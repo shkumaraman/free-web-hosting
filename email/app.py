@@ -153,7 +153,7 @@ HTML_TEMPLATE = """
                     </select>
                 </div>
             </div>
-            <div class="hint">Custom port use karte waqt encryption manually match karein.</div>
+            <div class="hint">Match the encryption manually when using a custom port.</div>
         </div>
 
         <div class="grid-2">
@@ -287,7 +287,7 @@ def send_email(smtp_server, smtp_port, login_email, login_password,
     except smtplib.SMTPException as e:
         return False, f"SMTP error: {e}"
     except ssl.SSLError as e:
-        return False, f"SSL error: {e}. Port/encryption mismatch ho sakta hai."
+        return False, f"SSL error: {e}. Port/encryption mismatch may be the cause."
     except Exception as e:
         return False, f"{type(e).__name__}: {e}"
     finally:
