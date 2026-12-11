@@ -1,3 +1,4 @@
+import os
 import smtplib
 import ssl
 from flask import Flask, render_template_string, request
@@ -101,6 +102,7 @@ HTML_TEMPLATE = """
         }
         .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
         hr { border: none; border-top: 1px solid #e1e4e8; margin: 20px 0; }
+        .hint { font-size: 0.8em; color: #888; margin-top: 4px; }
         @media (max-width: 600px) { .grid-2 { grid-template-columns: 1fr; } }
     </style>
 </head>
@@ -125,10 +127,35 @@ HTML_TEMPLATE = """
                 <input type="text" name="smtp_server" placeholder="smtp.gmail.com" required>
             </div>
             <div>
-                <label>Port</label>
-                <input type="number" name="smtp_port" placeholder="587" value="587" required>
+                <label>Connection Type</label>
+                <select name="conn_type" id="conn_type">
+                    <option value="tls_587" selected>STARTTLS — Port 587 (default)</option>
+                    <option value="ssl_465">SSL/TLS — Port 465</option>
+                    <option value="plain_25">None — Port 25 (server relay only)</option>
+                    <option value="tls_2525">STARTTLS — Port 2525 (fallback)</option>
+                    <option value="custom">Custom…</option>
+                </select>
             </div>
         </div>
+
+        <div id="custom_fields" style="display:none">
+            <div class="grid-2">
+                <div>
+                    <label>Port</label>
+                    <input type="number" name="smtp_port_custom" placeholder="587" value="587">
+                </div>
+                <div>
+                    <label>Encryption</label>
+                    <select name="encryption_custom">
+                        <option value="tls">STARTTLS</option>
+                        <option value="ssl">SSL</option>
+                        <option value="none">None</option>
+                    </select>
+                </div>
+            </div>
+            <div class="hint">Custom port use karte waqt encryption manually match karein.</div>
+        </div>
+
         <div class="grid-2">
             <div>
                 <label>Login Email</label>
@@ -139,12 +166,6 @@ HTML_TEMPLATE = """
                 <input type="password" name="login_password" placeholder="xxxx xxxx xxxx xxxx" required>
             </div>
         </div>
-        <label>Encryption</label>
-        <select name="encryption">
-            <option value="tls" selected>STARTTLS (port 587)</option>
-            <option value="ssl">SSL (port 465)</option>
-            <option value="none">None</option>
-        </select>
 
         <div class="section-title">Sender Identity</div>
         <div class="grid-2">
@@ -174,13 +195,25 @@ HTML_TEMPLATE = """
     </form>
 </div>
 
+<script>
+document.getElementById('conn_type').addEventListener('change', function () {
+    document.getElementById('custom_fields').style.display =
+        this.value === 'custom' ? 'block' : 'none';
+});
+</script>
 </body>
 </html>
 """
 
+CONN_MAP = {
+    "tls_587":  ("tls",  587),
+    "ssl_465":  ("ssl",  465),
+    "plain_25": ("none", 25),
+    "tls_2525": ("tls",  2525),
+}
 
-def _sanitize_header(value: str) -> str:
-    """Strip CR/LF to prevent header injection."""
+
+def _sanitize_header(value):
     if value is None:
         return ""
     return value.replace("\r", "").replace("\n", "").strip()
@@ -191,7 +224,6 @@ def send_email(smtp_server, smtp_port, login_email, login_password,
                encryption='tls'):
     server = None
     try:
-        # --- sanitize / validate ---
         smtp_server    = _sanitize_header(smtp_server)
         login_email    = _sanitize_header(login_email)
         recipient      = _sanitize_header(recipient)
@@ -199,7 +231,6 @@ def send_email(smtp_server, smtp_port, login_email, login_password,
         from_address   = _sanitize_header(from_address)
         subject        = _sanitize_header(subject)
 
-        # strip spaces from app-password (Gmail style "xxxx xxxx xxxx xxxx")
         login_password = login_password.replace(" ", "")
 
         if not body or not body.strip():
@@ -210,10 +241,8 @@ def send_email(smtp_server, smtp_port, login_email, login_password,
         except (TypeError, ValueError):
             return False, "Invalid port number."
 
-        # safe domain for Message-ID
         domain = from_address.split("@")[-1] if "@" in from_address else "localhost"
 
-        # --- build message ---
         msg = MIMEMultipart("alternative")
         msg["From"]    = f"{sender_name} <{from_address}>"
         msg["To"]      = recipient
@@ -225,7 +254,6 @@ def send_email(smtp_server, smtp_port, login_email, login_password,
 
         msg.attach(MIMEText(body, "html", "utf-8"))
 
-        # --- connect ---
         timeout = 20
         if encryption == "ssl":
             context = ssl.create_default_context()
@@ -240,7 +268,14 @@ def send_email(smtp_server, smtp_port, login_email, login_password,
                 server.ehlo()
 
         server.login(login_email, login_password)
-        server.sendmail(login_email, recipient, msg.as_string())
+
+        refused = server.sendmail(login_email, recipient, msg.as_string())
+        if refused:
+            failed = ", ".join(
+                f"{addr}({code})" for addr, (code, _) in refused.items()
+            )
+            return True, f"Partially sent. Refused: {failed}"
+
         return True, "Email sent successfully."
 
     except smtplib.SMTPAuthenticationError:
@@ -252,7 +287,7 @@ def send_email(smtp_server, smtp_port, login_email, login_password,
     except smtplib.SMTPException as e:
         return False, f"SMTP error: {e}"
     except ssl.SSLError as e:
-        return False, f"SSL error: {e}"
+        return False, f"SSL error: {e}. Port/encryption mismatch ho sakta hai."
     except Exception as e:
         return False, f"{type(e).__name__}: {e}"
     finally:
@@ -270,16 +305,21 @@ def index():
 
     if request.method == "POST":
         smtp_server   = request.form.get("smtp_server", "").strip()
-        smtp_port     = request.form.get("smtp_port", "587").strip()
         login_email   = request.form.get("login_email", "").strip()
         login_password= request.form.get("login_password", "")
-        encryption    = request.form.get("encryption", "tls")
+        conn_type     = request.form.get("conn_type", "tls_587")
 
         sender_name   = request.form.get("sender_name", "").strip()
         from_address  = request.form.get("from_address", "").strip()
         recipient     = request.form.get("recipient", "").strip()
         subject       = request.form.get("subject", "").strip()
         body          = request.form.get("body", "")
+
+        if conn_type == "custom":
+            smtp_port  = request.form.get("smtp_port_custom", "587").strip()
+            encryption = request.form.get("encryption_custom", "tls")
+        else:
+            encryption, smtp_port = CONN_MAP.get(conn_type, ("tls", 587))
 
         required = [smtp_server, login_email, login_password,
                     sender_name, from_address, recipient, subject, body]
