@@ -3,104 +3,112 @@ import ssl
 from flask import Flask, render_template_string, request
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-from datetime import datetime
+from email.utils import formatdate
+from datetime import datetime, timezone
 
 app = Flask(__name__)
 
-# HTML Template with inline CSS (No external files)
 HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Pro Email Spoofing</title>
+    <title>Mail Sender</title>
     <style>
-        body { 
-            font-family: 'Courier New', Courier, monospace; 
-            background-color: #0d1117; 
-            color: #c9d1d9; 
-            display: flex; 
-            justify-content: center; 
-            align-items: center; 
-            min-height: 100vh; 
-            margin: 0; 
-            padding: 20px;
-            box-sizing: border-box;
+        * { box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+            background: #f5f7fa;
+            color: #333;
+            display: flex;
+            justify-content: center;
+            align-items: flex-start;
+            min-height: 100vh;
+            margin: 0;
+            padding: 30px 15px;
         }
-        .container { 
-            background: #161b22; 
-            padding: 2rem; 
-            border-radius: 8px; 
-            border: 1px solid #30363d;
-            box-shadow: 0 4px 12px rgba(0,0,0,0.5); 
-            width: 100%; 
-            max-width: 700px; 
+        .container {
+            background: #ffffff;
+            padding: 28px;
+            border-radius: 10px;
+            border: 1px solid #e1e4e8;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.05);
+            width: 100%;
+            max-width: 680px;
         }
-        h2 { 
-            text-align: center; 
-            color: #58a6ff; 
-            margin-bottom: 25px; 
-            text-transform: uppercase;
-            letter-spacing: 2px;
+        h2 {
+            text-align: center;
+            color: #2c3e50;
+            margin: 0 0 24px;
+            font-weight: 600;
+            font-size: 1.4em;
         }
-        label { 
-            display: block; 
-            margin-top: 15px; 
-            font-weight: bold; 
-            color: #8b949e; 
-            font-size: 0.9em;
+        label {
+            display: block;
+            margin-top: 14px;
+            font-weight: 500;
+            color: #555;
+            font-size: 0.88em;
         }
-        input, textarea, select { 
-            width: 100%; 
-            padding: 12px; 
-            margin-top: 5px; 
-            border: 1px solid #30363d; 
-            border-radius: 6px; 
-            box-sizing: border-box; 
-            background: #0d1117; 
-            color: white; 
+        input, textarea, select {
+            width: 100%;
+            padding: 10px 12px;
+            margin-top: 5px;
+            border: 1px solid #d1d5db;
+            border-radius: 6px;
+            background: #fff;
+            color: #333;
             font-family: inherit;
+            font-size: 0.95em;
         }
-        input:focus, textarea:focus { 
-            outline: none; 
-            border-color: #58a6ff; 
-            box-shadow: 0 0 0 2px rgba(88, 166, 255, 0.2);
+        input:focus, textarea:focus, select:focus {
+            outline: none;
+            border-color: #4a90e2;
+            box-shadow: 0 0 0 3px rgba(74,144,226,0.15);
         }
-        button { 
-            width: 100%; 
-            padding: 14px; 
-            background-color: #238636; 
-            color: white; 
-            border: none; 
-            border-radius: 6px; 
-            margin-top: 25px; 
-            cursor: pointer; 
-            font-size: 16px; 
-            font-weight: bold; 
+        button {
+            width: 100%;
+            padding: 12px;
+            background-color: #4a90e2;
+            color: #fff;
+            border: none;
+            border-radius: 6px;
+            margin-top: 22px;
+            cursor: pointer;
+            font-size: 15px;
+            font-weight: 600;
             transition: background 0.2s;
         }
-        button:hover { background-color: #2ea043; }
-        .msg { padding: 12px; margin-top: 15px; border-radius: 6px; text-align: center; font-weight: bold; }
-        .success { background-color: #238636; color: #fff; border: 1px solid #2ea043; }
-        .error { background-color: #da3633; color: #fff; border: 1px solid #f85149; }
-        .section-title { 
-            color: #ffd700; 
-            margin-top: 30px; 
-            margin-bottom: 10px;
-            border-bottom: 1px dashed #30363d;
-            padding-bottom: 5px;
-            font-size: 1.1em;
+        button:hover { background-color: #3a7bc8; }
+        .msg {
+            padding: 11px;
+            margin-top: 14px;
+            border-radius: 6px;
+            text-align: center;
+            font-size: 0.92em;
         }
-        .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 15px; }
+        .success { background: #e6f4ea; color: #1e7e34; border: 1px solid #b7dfc2; }
+        .error   { background: #fdecea; color: #b02a37; border: 1px solid #f5c2c7; }
+        .section-title {
+            color: #2c3e50;
+            margin-top: 26px;
+            margin-bottom: 4px;
+            padding-bottom: 6px;
+            border-bottom: 1px solid #e1e4e8;
+            font-size: 0.98em;
+            font-weight: 600;
+        }
+        .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+        hr { border: none; border-top: 1px solid #e1e4e8; margin: 20px 0; }
         @media (max-width: 600px) { .grid-2 { grid-template-columns: 1fr; } }
     </style>
 </head>
 <body>
 
 <div class="container">
-    <h2>🎭 Ultimate Spoof Tool</h2>
-    
+    <h2>Mail Sender</h2>
+
     {% if error %}
         <div class="msg error">{{ error }}</div>
     {% endif %}
@@ -109,9 +117,8 @@ HTML_TEMPLATE = """
     {% endif %}
 
     <form method="POST">
-        
-        <!-- SECTION 1: SMTP CREDENTIALS -->
-        <div class="section-title">1. SMTP Connection Details (Your Gateway)</div>
+
+        <div class="section-title">SMTP Connection</div>
         <div class="grid-2">
             <div>
                 <label>SMTP Server</label>
@@ -124,130 +131,175 @@ HTML_TEMPLATE = """
         </div>
         <div class="grid-2">
             <div>
-                <label>Your Login Email</label>
-                <input type="email" name="login_email" placeholder="your_real@gmail.com" required>
+                <label>Login Email</label>
+                <input type="email" name="login_email" placeholder="you@example.com" required>
             </div>
             <div>
-                <label>Your App Password / Token</label>
-                <input type="password" name="login_password" placeholder="xxxx xxxx xxxx" required>
+                <label>App Password / Token</label>
+                <input type="password" name="login_password" placeholder="xxxx xxxx xxxx xxxx" required>
             </div>
         </div>
         <label>Encryption</label>
         <select name="encryption">
-            <option value="tls">STARTTLS (Recommended for 587)</option>
-            <option value="ssl">SSL (For 465)</option>
+            <option value="tls" selected>STARTTLS (port 587)</option>
+            <option value="ssl">SSL (port 465)</option>
             <option value="none">None</option>
         </select>
 
-        <!-- SECTION 2: SPOOFED IDENTITY -->
-        <div class="section-title">2. The Fake Identity (What Victim Sees)</div>
+        <div class="section-title">Sender Identity</div>
         <div class="grid-2">
             <div>
-                <label>Spoofed Name</label>
-                <input type="text" name="fake_name" placeholder="Facebook Support" required>
+                <label>Sender Name</label>
+                <input type="text" name="sender_name" placeholder="Support Team" required>
             </div>
             <div>
-                <label>Spoofed From Address</label>
-                <input type="email" name="fake_from" placeholder="support@facebook.com" required>
+                <label>From Address</label>
+                <input type="email" name="from_address" placeholder="support@yourdomain.com" required>
             </div>
         </div>
 
-        <hr style="border-color: #30363d; margin: 20px 0;">
+        <hr>
 
-        <!-- SECTION 3: RECIPIENT & CONTENT -->
+        <div class="section-title">Recipient &amp; Content</div>
         <label>Recipient Email</label>
-        <input type="email" name="recipient" placeholder="victim@example.com" required>
+        <input type="email" name="recipient" placeholder="someone@example.com" required>
 
-        <label>Subject Line</label>
-        <input type="text" name="subject" placeholder="Urgent Action Required" required>
+        <label>Subject</label>
+        <input type="text" name="subject" placeholder="Hello" required>
 
-        <label>Message Body (Supports HTML)</label>
-        <textarea name="body" rows="8" placeholder="<h2>Hello User,</h2><p>Please click below to verify...</p>"></textarea>
+        <label>Message Body (HTML allowed)</label>
+        <textarea name="body" rows="8" placeholder="<p>Write your message here...</p>" required></textarea>
 
-        <button type="submit">🚀 Send Spoofed Email</button>
+        <button type="submit">Send Email</button>
     </form>
 </div>
 
 </body>
-</html"""
+</html>
+"""
 
-def send_email(smtp_server, smtp_port, login_email, login_password, fake_name, fake_from, recipient, subject, body, encryption='tls'):
+
+def _sanitize_header(value: str) -> str:
+    """Strip CR/LF to prevent header injection."""
+    if value is None:
+        return ""
+    return value.replace("\r", "").replace("\n", "").strip()
+
+
+def send_email(smtp_server, smtp_port, login_email, login_password,
+               sender_name, from_address, recipient, subject, body,
+               encryption='tls'):
+    server = None
     try:
-        msg = MIMEMultipart('mixed')
-        
-        # Set Headers
-        msg['From'] = f"{fake_name} <{fake_from}>"
-        msg['To'] = recipient
-        msg['Subject'] = subject
-        
-        # Add Date and Message-ID for better deliverability (looks more professional)
-        msg['Date'] = datetime.now().strftime("%a, %d %b %Y %H:%M:%S +0000")
-        msg['Message-ID'] = f"<{datetime.now().timestamp()}@{fake_from.split('@')[1]}>"
+        # --- sanitize / validate ---
+        smtp_server    = _sanitize_header(smtp_server)
+        login_email    = _sanitize_header(login_email)
+        recipient      = _sanitize_header(recipient)
+        sender_name    = _sanitize_header(sender_name)
+        from_address   = _sanitize_header(from_address)
+        subject        = _sanitize_header(subject)
 
-        # Attach Body
-        msg.attach(MIMEText(body, 'html'))
+        # strip spaces from app-password (Gmail style "xxxx xxxx xxxx xxxx")
+        login_password = login_password.replace(" ", "")
 
-        # Connect to SMTP
-        if encryption == 'ssl':
+        if not body or not body.strip():
+            return False, "Message body is empty."
+
+        try:
+            smtp_port_int = int(smtp_port)
+        except (TypeError, ValueError):
+            return False, "Invalid port number."
+
+        # safe domain for Message-ID
+        domain = from_address.split("@")[-1] if "@" in from_address else "localhost"
+
+        # --- build message ---
+        msg = MIMEMultipart("alternative")
+        msg["From"]    = f"{sender_name} <{from_address}>"
+        msg["To"]      = recipient
+        msg["Subject"] = subject
+        msg["Date"]    = formatdate(localtime=False)
+        msg["Message-ID"] = (
+            f"<{datetime.now(timezone.utc).timestamp()}@{domain}>"
+        )
+
+        msg.attach(MIMEText(body, "html", "utf-8"))
+
+        # --- connect ---
+        timeout = 20
+        if encryption == "ssl":
             context = ssl.create_default_context()
-            server = smtplib.SMTP_SSL(smtp_server, int(smtp_port), context=context)
+            server = smtplib.SMTP_SSL(
+                smtp_server, smtp_port_int, context=context, timeout=timeout
+            )
         else:
-            server = smtplib.SMTP(smtp_server, int(smtp_port))
-            if encryption == 'tls':
+            server = smtplib.SMTP(smtp_server, smtp_port_int, timeout=timeout)
+            if encryption == "tls":
                 server.ehlo()
                 server.starttls(context=ssl.create_default_context())
                 server.ehlo()
 
-        # Login with REAL credentials
         server.login(login_email, login_password)
-        
-        # Send Mail
-        # Important: We send FROM login_email but the header says fake_from
         server.sendmail(login_email, recipient, msg.as_string())
-        
-        server.quit()
-        return True, "Email sent successfully! Check inbox/spam."
-        
-    except smtplib.SMTPAuthenticationError:
-        return False, "Authentication Failed. Check your Email/Password or use an App Password."
-    except smtplib.SMTPException as e:
-        return False, f"SMTP Error: {str(e)}"
-    except Exception as e:
-        return False, f"Connection Error: {str(e)}"
+        return True, "Email sent successfully."
 
-@app.route('/', methods=['GET', 'POST'])
+    except smtplib.SMTPAuthenticationError:
+        return False, "Authentication failed. Check email/password or use an app password."
+    except smtplib.SMTPRecipientsRefused:
+        return False, "Recipient address was refused by the server."
+    except smtplib.SMTPServerDisconnected:
+        return False, "Server disconnected unexpectedly. Check port/encryption."
+    except smtplib.SMTPException as e:
+        return False, f"SMTP error: {e}"
+    except ssl.SSLError as e:
+        return False, f"SSL error: {e}"
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+    finally:
+        if server is not None:
+            try:
+                server.quit()
+            except Exception:
+                pass
+
+
+@app.route("/", methods=["GET", "POST"])
 def index():
     error = None
     success = None
-    
-    if request.method == 'POST':
-        # Get inputs
-        smtp_server = request.form.get('smtp_server')
-        smtp_port = request.form.get('smtp_port', '587')
-        login_email = request.form.get('login_email')
-        login_password = request.form.get('login_password')
-        encryption = request.form.get('encryption', 'tls')
-        
-        fake_name = request.form.get('fake_name')
-        fake_from = request.form.get('fake_from')
-        recipient = request.form.get('recipient')
-        subject = request.form.get('subject')
-        body = request.form.get('body')
 
-        if not all([smtp_server, login_email, login_password, fake_from, recipient]):
-            return render_template_string(HTML_TEMPLATE, error="Please fill in SMTP details and core fields.")
+    if request.method == "POST":
+        smtp_server   = request.form.get("smtp_server", "").strip()
+        smtp_port     = request.form.get("smtp_port", "587").strip()
+        login_email   = request.form.get("login_email", "").strip()
+        login_password= request.form.get("login_password", "")
+        encryption    = request.form.get("encryption", "tls")
 
-        status, message = send_email(
+        sender_name   = request.form.get("sender_name", "").strip()
+        from_address  = request.form.get("from_address", "").strip()
+        recipient     = request.form.get("recipient", "").strip()
+        subject       = request.form.get("subject", "").strip()
+        body          = request.form.get("body", "")
+
+        required = [smtp_server, login_email, login_password,
+                    sender_name, from_address, recipient, subject, body]
+        if not all(required):
+            return render_template_string(
+                HTML_TEMPLATE, error="Please fill in all fields."
+            )
+
+        ok, message = send_email(
             smtp_server, smtp_port, login_email, login_password,
-            fake_name, fake_from, recipient, subject, body, encryption
+            sender_name, from_address, recipient, subject, body, encryption
         )
-        
-        if status:
+
+        if ok:
             success = message
         else:
             error = message
-            
+
     return render_template_string(HTML_TEMPLATE, error=error, success=success)
 
-if __name__ == '__main__':
-    app.run(debug=True, host='0.0.0.0', port=8080)
+
+if __name__ == "__main__":
+    app.run(debug=False, host="127.0.0.1", port=8080)
