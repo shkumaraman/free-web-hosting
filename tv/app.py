@@ -1,10 +1,14 @@
+import gzip
 import os
 import re
-from urllib.parse import unquote, urljoin, urlparse
+import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import unquote, urljoin, urlparse
+
+import requests
 from bs4 import BeautifulSoup
 from flask import Flask, render_template_string, request
-import requests
 
 app = Flask(__name__)
 
@@ -20,62 +24,68 @@ HEADERS = {
     "Accept": "*/*",
 }
 
-SITEMAP_CACHE = []
+SITEMAP_CACHE = {"urls": [], "failed": 0, "expires": 0}
+PER_PAGE = 60
 
-EXACT_REMOVE_TEXTS = [
-    "FilmyZilla.com",
-    "[email\xa0protected]",
-    "[email protected]",
-    "DMCA Complaint (Instant Removal)",
-]
+JUNK_TEXT = re.compile(
+    r"\[email\s*protected\]|DMCA\s*Complaint(\s*\(\s*Instant\s*Removal\s*\))?",
+    re.IGNORECASE,
+)
+JUNK_URL = re.compile(r"email-protection|dmca[-_]?complaint", re.IGNORECASE)
 
 
 def clean_text(text):
-    if not text:
-        return ""
-    for item in EXACT_REMOVE_TEXTS:
-        text = text.replace(item, "")
-    return " ".join(text.split()).strip()
+    return " ".join(JUNK_TEXT.sub(" ", text).split()).strip(" -|:,")
 
 
-def collect_sitemap_urls(sitemap_url, limit, depth=0):
-    urls = []
+def fetch_sitemap(sitemap_url):
     try:
-        resp = requests.get(sitemap_url, headers=HEADERS, timeout=12)
+        resp = requests.get(sitemap_url, headers=HEADERS, timeout=30)
         resp.raise_for_status()
-        root = ET.fromstring(resp.content)
-        for elem in root.iter():
-            if "}" in elem.tag:
-                elem.tag = elem.tag.split("}", 1)[1]
-
-        sitemaps = root.findall(".//sitemap/loc")
-        if sitemaps and depth < 2:
-            for sm in sitemaps[:5]:
-                if sm.text:
-                    urls.extend(
-                        collect_sitemap_urls(sm.text.strip(), limit, depth + 1)
-                    )
-                if len(urls) >= limit:
-                    break
-        else:
-            for loc in root.findall(".//url/loc"):
-                if loc.text:
-                    urls.append(loc.text.strip())
-                if len(urls) >= limit:
-                    break
+        content = resp.content
+        if content[:2] == b"\x1f\x8b":
+            content = gzip.decompress(content)
+        root = ET.fromstring(content.strip())
+        is_index = root.tag.split("}")[-1] == "sitemapindex"
+        locs = []
+        for entry in root:
+            for child in entry:
+                if child.tag.split("}")[-1] == "loc" and child.text:
+                    locs.append(child.text.strip())
+        return is_index, locs, True
     except Exception as e:
-        print(f"Sitemap error: {e}")
+        print(f"Sitemap error ({sitemap_url}): {e}")
+        return False, [], False
 
-    return urls[:limit]
 
+def parse_sitemap(sitemap_url):
+    if time.time() < SITEMAP_CACHE["expires"]:
+        return SITEMAP_CACHE["urls"]
 
-def parse_sitemap(sitemap_url, limit=500):
-    global SITEMAP_CACHE
-    if not SITEMAP_CACHE:
-        SITEMAP_CACHE = list(
-            dict.fromkeys(collect_sitemap_urls(sitemap_url, limit))
-        )
-    return SITEMAP_CACHE
+    urls = {}
+    seen = {sitemap_url}
+    pending = [sitemap_url]
+    failed = 0
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        while pending:
+            batch, pending = pending, []
+            for is_index, locs, ok in pool.map(fetch_sitemap, batch):
+                failed += not ok
+                for loc in locs:
+                    if not is_index:
+                        urls[loc] = None
+                    elif loc not in seen:
+                        seen.add(loc)
+                        pending.append(loc)
+
+    SITEMAP_CACHE.update(
+        urls=[u for u in urls if not JUNK_URL.search(u)],
+        failed=failed,
+        expires=time.time() + (60 if failed else 3600),
+    )
+    print(f"Sitemap: {len(urls)} URLs, {failed} files failed")
+    return SITEMAP_CACHE["urls"]
 
 
 def extract_verified_links(html, base_url):
@@ -141,14 +151,15 @@ def resolve_page_or_media(target_url):
             is_audio = "audio/" in content_type or path.endswith(
                 (".mp3", ".m4a")
             )
-            raw_title = (
-                unquote(os.path.basename(urlparse(final_url).path))
-                or "Resolved Media"
-            )
             return {
                 "media_kind": "audio" if is_audio else "video",
                 "stream_url": final_url,
-                "title": clean_text(raw_title) or "Resolved Media",
+                "title": (
+                    clean_text(
+                        unquote(os.path.basename(urlparse(final_url).path))
+                    )
+                    or "Resolved Media"
+                ),
                 "thumbnail": None,
                 "verified_servers": [],
                 "other_links": [],
@@ -164,12 +175,11 @@ def resolve_page_or_media(target_url):
     for tag in soup(["style", "script", "link"]):
         tag.decompose()
 
-    raw_title = (
-        soup.title.string.strip()
+    title = (
+        clean_text(soup.title.string)
         if (soup.title and soup.title.string)
-        else final_url
-    )
-    title = clean_text(raw_title) or final_url
+        else ""
+    ) or final_url
 
     thumbnail = None
     og_img = soup.find("meta", property="og:image")
@@ -189,13 +199,14 @@ def resolve_page_or_media(target_url):
             urlparse(u).netloc == base_domain
             and u not in seen
             and u not in verified_servers
+            and not JUNK_URL.search(u)
         ):
-            raw_link_text = a.get_text(" ", strip=True)
-            cleaned_link_text = clean_text(raw_link_text)
-            if raw_link_text and not cleaned_link_text:
+            raw = a.get_text(" ", strip=True)
+            text = clean_text(raw)
+            if raw and not text:
                 continue
             seen.add(u)
-            other_links.append({"href": u, "text": cleaned_link_text or u})
+            other_links.append({"href": u, "text": text or u})
 
     direct_stream = None
     media_kind = "video"
@@ -221,6 +232,7 @@ UI_TEMPLATE = """
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <meta name="color-scheme" content="light">
+    <meta name="referrer" content="no-referrer">
     <title>{% if data %}{{ data.title }} - {% endif %}StreamBox</title>
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -327,7 +339,7 @@ UI_TEMPLATE = """
                         {% if data.media_kind == 'audio' %}
                             <div class="audio"><audio controls autoplay referrerpolicy="no-referrer" src="{{ data.stream_url }}"></audio></div>
                         {% else %}
-                            <video controls autoplay playsinline preload="metadata" referrerpolicy="no-referrer" poster="{{ data.thumbnail or '' }}" src="{{ data.stream_url }}"></video>
+                            <video controls autoplay playsinline referrerpolicy="no-referrer" preload="metadata" poster="{{ data.thumbnail or '' }}" src="{{ data.stream_url }}"></video>
                         {% endif %}
                     </div>
                     <h1>{{ data.title }}</h1>
@@ -361,14 +373,22 @@ UI_TEMPLATE = """
             {% endif %}
 
             {% if results is not none %}
-                <h2>Results ({{ results|length }})</h2>
+                <h2>Results ({{ total }})</h2>
+                <p class="muted" style="margin-bottom:12px">Searched {{ indexed }} URLs{% if failed %}. {{ failed }} sitemap files could not be loaded, check the terminal{% endif %}.</p>
                 <div class="grid">
                     {% for u in results %}
-                        <a class="card" href="/watch?url={{ u | urlencode }}" title="{{ u }}"><svg><use href="#play"/></svg><span>{{ clean_text(u.rstrip('/').split('/')[-1].replace('-', ' ').replace('_', ' ')) }}</span></a>
+                        <a class="card" href="/watch?url={{ u | urlencode }}" title="{{ u }}"><svg><use href="#play"/></svg><span>{{ u.rstrip('/').split('/')[-1].replace('-', ' ').replace('_', ' ') }}</span></a>
                     {% else %}
                         <p class="muted">No results. Try a different keyword.</p>
                     {% endfor %}
                 </div>
+                {% if pages > 1 %}
+                    <div class="actions" style="justify-content:center; align-items:center">
+                        {% if page > 1 %}<a class="btn" href="/?q={{ query | urlencode }}&page={{ page - 1 }}">Previous</a>{% endif %}
+                        <span class="muted">{{ page }} / {{ pages }}</span>
+                        {% if page < pages %}<a class="btn" href="/?q={{ query | urlencode }}&page={{ page + 1 }}">Next</a>{% endif %}
+                    </div>
+                {% endif %}
             {% endif %}
         </main>
     {% endif %}
@@ -400,7 +420,6 @@ def render_page(**context):
         "results": None,
         "data": None,
         "error": None,
-        "clean_text": clean_text,
     }
     values.update(context)
     return render_template_string(UI_TEMPLATE, **values)
@@ -419,7 +438,19 @@ def index():
 
     urls = parse_sitemap(SITEMAP_URL)
     results = [u for u in urls if query.lower() in unquote(u).lower()]
-    return render_page(query=query, results=results)
+    total = len(results)
+    pages = max(1, (total + PER_PAGE - 1) // PER_PAGE)
+    page = min(max(request.args.get("page", 1, type=int), 1), pages)
+    start = (page - 1) * PER_PAGE
+    return render_page(
+        query=query,
+        results=results[start : start + PER_PAGE],
+        total=total,
+        page=page,
+        pages=pages,
+        indexed=len(urls),
+        failed=SITEMAP_CACHE["failed"],
+    )
 
 
 @app.route("/watch")
