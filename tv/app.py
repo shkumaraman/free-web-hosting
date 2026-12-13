@@ -505,7 +505,7 @@ UI_TEMPLATE = """
         .kick-btn:hover { background: #fad2cf; }
         .kick-btn svg { width: 16px; height: 16px; }
 
-        .chat-wrap { margin-top: 12px; border: 1px solid #e5e5e5; border-radius: 14px; display: flex; flex-direction: column; height: calc(100dvh - 340px); min-height: 240px; background: #fff; overflow: hidden; }
+        .chat-wrap { margin-top: 16px; border: 1px solid #e5e5e5; border-radius: 14px; display: flex; flex-direction: column; height: 320px; background: #fff; overflow: hidden; }
         .chat-messages { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
         .msg { font-size: 14px; line-height: 1.4; background: #f2f2f2; padding: 8px 12px; border-radius: 12px; align-self: flex-start; max-width: 85%; overflow-wrap: anywhere; }
         .msg.me { background: #0f0f0f; color: #fff; align-self: flex-end; }
@@ -519,6 +519,7 @@ UI_TEMPLATE = """
         .av-btn.on { background: #0f0f0f; color: #fff; }
         .av-btn.off { background: #fdecea; color: #c5221f; }
         .send-btn { position: absolute; right: 4px; width: 32px; height: 32px; border-radius: 50%; border: 0; background: #0f0f0f; color: #fff; display: grid; place-items: center; cursor: pointer; }
+        .send-btn:hover { background: #272727; }
         .send-btn svg { width: 16px; height: 16px; }
 
         @supports (-webkit-touch-callout: none) {
@@ -528,12 +529,12 @@ UI_TEMPLATE = """
         @media (max-width: 600px) {
             header { gap: 6px; padding: 8px; }
             header .logo b { display: none; }
-            main { padding: 10px 10px 0; }
+            main { padding: 10px; }
             h1 { font-size: 17px; }
             .search button { width: 46px; }
             .actions .btn { flex: 1; }
             .player { border-radius: 0; margin-left: -10px; margin-right: -10px; }
-            .chat-wrap { height: calc(100dvh - 310px); min-height: 220px; border-radius: 14px 14px 0 0; border-bottom: 0; margin-left: -10px; margin-right: -10px; }
+            .chat-wrap { height: 280px; }
         }
     </style>
 </head>
