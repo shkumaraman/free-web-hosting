@@ -1,4 +1,4 @@
-import os, re, io, json, socket, hashlib, hmac, base64, threading, mimetypes, ipaddress, html, zipfile
+import os, re, io, json, socket, hashlib, hmac, base64, threading, mimetypes, ipaddress, html, zipfile, posixpath
 import urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote, quote
@@ -8,6 +8,7 @@ DB_FILE = "registry.json"
 LOCK = threading.RLock()
 MAX_BODY = 16 * 1024 * 1024
 DOMAIN_RE = re.compile(r"^(?=.{3,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{1,63}$")
+SUB_LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 
 
 def load_db():
@@ -20,9 +21,10 @@ def load_db():
 
 def save_db(db):
     with LOCK:
-        with open(DB_FILE + ".tmp", "w", encoding="utf-8") as f:
+        tmp = DB_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(db, f)
-        os.replace(DB_FILE + ".tmp", DB_FILE)
+        os.replace(tmp, DB_FILE)
 
 
 def hash_pin(pin, salt):
@@ -30,11 +32,34 @@ def hash_pin(pin, salt):
 
 
 def pin_ok(site, pin):
+    if not site or not pin:
+        return False
     if "salt" in site:
         got = hash_pin(pin, site["salt"])
     else:
         got = hashlib.sha256(pin.encode()).hexdigest()
     return hmac.compare_digest(got, site.get("pin_hash", ""))
+
+
+def get_owner_site(db, domain):
+    domains = db["domains"]
+    site = domains.get(domain)
+    if not site:
+        return None, None
+    parent = site.get("parent")
+    if parent and parent in domains:
+        return parent, domains[parent]
+    return domain, site
+
+
+def find_parent_in_db(db, domain):
+    parts = domain.split(".")
+    for i in range(1, len(parts) - 1):
+        cand = ".".join(parts[i:])
+        if cand in db["domains"]:
+            root_name, root_site = get_owner_site(db, cand)
+            return root_name, root_site
+    return None, None
 
 
 def find_site(db, host):
@@ -47,11 +72,57 @@ def find_site(db, host):
 
 
 def guess_mime(name):
-    known = {"wasm": "application/wasm", "js": "text/javascript", "mjs": "text/javascript", "json": "application/json"}
+    known = {"wasm": "application/wasm", "js": "text/javascript", "mjs": "text/javascript", "json": "application/json", "svg": "image/svg+xml"}
     mime = known.get(name.rsplit(".", 1)[-1].lower()) or mimetypes.guess_type(name)[0] or "application/octet-stream"
     if mime.startswith("text/") or mime == "application/json":
         mime += "; charset=utf-8"
     return mime
+
+
+def clean_subpath(raw_sub):
+    sub = unquote(raw_sub).lstrip("/")
+    if not sub or sub.endswith("/"):
+        sub += "index.html"
+    norm = posixpath.normpath("/" + sub).lstrip("/")
+    if norm.startswith("..") or norm == ".":
+        return "index.html"
+    return norm
+
+
+def storage_shim(domain):
+    dom_json = json.dumps(domain)
+    return (
+        f'<base href="/site/{quote(domain)}/">'
+        f'<script>(function(){{const P="bharat_ns_"+{dom_json}+":";'
+        f'function mk(st){{return{{get length(){{let c=0;for(let i=0;i<st.length;i++)if(st.key(i).startsWith(P))c++;return c}},'
+        f'key(n){{let k=[];for(let i=0;i<st.length;i++)if(st.key(i).startsWith(P))k.push(st.key(i).slice(P.length));return k[n]??null}},'
+        f'getItem(k){{return st.getItem(P+k)}},setItem(k,v){{st.setItem(P+k,String(v))}},removeItem(k){{st.removeItem(P+k)}},'
+        f'clear(){{let k=[];for(let i=0;i<st.length;i++)if(st.key(i).startsWith(P))k.push(st.key(i));k.forEach(x=>st.removeItem(x))}}}}}}'
+        f'try{{const ls=mk(window.localStorage),ss=mk(window.sessionStorage);'
+        f'Object.defineProperty(window,"localStorage",{{value:ls}});Object.defineProperty(window,"sessionStorage",{{value:ss}});'
+        f'const CK=P+"__cookies__";Object.defineProperty(document,"cookie",{{configurable:true,'
+        f'get(){{const m=JSON.parse(window.localStorage.getItem(CK)||"{{}}");const now=Date.now();let out=[],ch=false;'
+        f'for(const[k,v]of Object.entries(m)){{if(v.e&&v.e<now){{delete m[k];ch=true}}else out.push(k+"="+v.v)}}'
+        f'if(ch)window.localStorage.setItem(CK,JSON.stringify(m));return out.join("; ")}},'
+        f'set(s){{const parts=String(s).split(";");const[kv,...attrs]=parts;const eq=kv.indexOf("=");if(eq<1)return;'
+        f'const k=kv.slice(0,eq).trim(),v=kv.slice(eq+1).trim();const m=JSON.parse(window.localStorage.getItem(CK)||"{{}}");let exp=0;'
+        f'for(const a of attrs){{const t=a.trim().toLowerCase();if(t.startsWith("max-age=")){{const sec=parseInt(t.slice(8),10);if(!isNaN(sec))exp=sec<=0?1:Date.now()+sec*1000}}'
+        f'else if(t.startsWith("expires=")){{const d=Date.parse(a.trim().slice(8));if(!isNaN(d))exp=d}}}}'
+        f'if(exp===1||exp&&exp<Date.now())delete m[k];else m[k]={{v,e:exp}};window.localStorage.setItem(CK,JSON.stringify(m))}}}})}}catch(e){{}}}})();</script>'
+    )
+
+
+def inject_html_runtime(raw_bytes, domain):
+    text = raw_bytes.decode("utf-8", errors="replace")
+    shim = storage_shim(domain)
+    if "<head>" in text:
+        text = text.replace("<head>", "<head>" + shim, 1)
+    elif "<html" in text:
+        idx = text.find(">")
+        text = text[:idx + 1] + "<head>" + shim + "</head>" + text[idx + 1:]
+    else:
+        text = shim + text
+    return text.encode("utf-8")
 
 
 def cipher(data, nonce, key):
@@ -82,7 +153,7 @@ def fetch_node(dns, domain, path):
     packet = nonce + hmac.new(key, nonce + enc, hashlib.sha256).digest() + enc
     with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
         s.settimeout(5)
-        s.connect((str(ip), dns["port"]))
+        s.connect((str(ip), int(dns["port"])))
         s.sendall(len(packet).to_bytes(4, "big") + packet)
         size = int.from_bytes(recv_exact(s, 4), "big")
         if not 48 <= size <= MAX_BODY:
@@ -188,8 +259,8 @@ UI = r"""<!DOCTYPE html>
 *{box-sizing:border-box}[hidden]{display:none!important}
 body{margin:0;height:100dvh;display:flex;flex-direction:column;font:14px system-ui,sans-serif;background:var(--bg);color:var(--fg)}
 header{display:flex;align-items:center;gap:4px;padding:8px;background:var(--bar)}header form{flex:1;display:flex;min-width:0}
-input,select,button{font:inherit;color:inherit}
-input,select{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px}
+input,button{font:inherit;color:inherit}
+input{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px}
 #addr{border-radius:20px;padding:8px 16px}
 button{cursor:pointer;background:none;border:0;border-radius:18px;padding:7px;display:inline-flex;align-items:center;justify-content:center}
 button:hover{background:rgba(128,128,128,0.14)}
@@ -202,17 +273,21 @@ button:hover{background:rgba(128,128,128,0.14)}
 .chip{background:var(--card);border:1px solid var(--line);border-radius:99px;padding:4px 12px;font-size:13px;cursor:pointer;text-decoration:none;color:var(--blue)}
 .res{display:block;padding:12px 0;border-bottom:1px solid var(--line);color:var(--mute);text-decoration:none}
 .res b{display:block;font-size:17px;font-weight:500;color:var(--blue)}
-aside{position:fixed;inset:0 0 0 auto;width:min(420px,100%);overflow:auto;padding:16px;background:var(--bg);border-left:1px solid var(--line);z-index:20}
+aside{position:fixed;inset:0 0 0 auto;width:min(440px,100%);overflow:auto;padding:16px;background:var(--bg);border-left:1px solid var(--line);z-index:20}
 nav{display:flex;gap:4px;margin:8px 0 12px}
 nav button{flex:1;border-radius:8px;padding:8px}
 nav button[aria-selected=true]{background:var(--bar);font-weight:600}
 label{display:block;margin-top:10px;color:var(--mute);font-size:13px}
 output{display:block;margin-top:10px;font-size:13px;font-weight:500}
 .dom-list{margin-top:16px;border-top:1px solid var(--line);padding-top:12px}
-.dom-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;background:var(--card);border:1px solid var(--line);border-radius:8px;margin-top:6px}
+.dom-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 10px;background:var(--card);border:1px solid var(--line);border-radius:8px;margin-top:6px}
 .dom-name{font-weight:600;color:var(--blue);cursor:pointer;word-break:break-all}
 .dom-meta{font-size:12px;color:var(--mute)}
-.mini-btn{border:1px solid var(--line);border-radius:6px;padding:4px 10px;font-size:12px}
+.mini-btn{border:1px solid var(--line);border-radius:6px;padding:5px 10px;font-size:12px;gap:4px}
+.box{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;margin-top:12px}
+.row{display:flex;gap:6px;align-items:center}
+details{margin-top:12px;border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--card)}
+summary{cursor:pointer;font-weight:600;font-size:13px;user-select:none}
 </style></head><body>
 <header>
 <button onclick="history.back()" aria-label="Back"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg></button>
@@ -232,19 +307,14 @@ output{display:block;margin-top:10px;font-size:13px;font-weight:500}
 <button data-t="p2">GitHub Deploy</button>
 <button data-t="p3">Backup</button>
 </nav>
+
 <section id="p1">
+<div id="reg-view">
 <label>Domain<input id="domain" placeholder="name.extension" autocapitalize="off"></label>
 <label>Owner PIN (kam se kam 4)<input id="pin" type="password" autocomplete="new-password"></label>
-<label>Mode<select id="mode"><option value="BUILTIN">Built-in hosting</option><option value="IPV6_PORT">External IPv6 node</option></select></label>
-<label>CNAME (optional, jaise www.name.ext)<input id="cname" autocapitalize="off"></label>
-<div id="ext" hidden>
-<label>IPv6 address<input id="aaaa" autocapitalize="off"></label>
-<label>Port<input id="port" type="number" min="1" max="65535"></label>
-<label>Encryption key<input id="enc_key" type="password"></label>
-</div>
-<button class="main" onclick="save(false)">Register Domain</button>
-<button class="sec" onclick="save(true)">Update Existing Records</button>
+<button class="main" onclick="registerDomain()">Register Domain</button>
 <output id="status1" role="status"></output>
+
 <div class="dom-list">
 <div style="display:flex;justify-content:space-between;align-items:center">
 <span style="font-weight:600;font-size:13px">Registered Domains</span>
@@ -252,15 +322,51 @@ output{display:block;margin-top:10px;font-size:13px;font-weight:500}
 </div>
 <div id="dom-items"></div>
 </div>
+</div>
+
+<div id="manage-view" hidden>
+<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
+<button class="mini-btn" onclick="closeManage()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg> Back</button>
+<strong id="m-title" style="color:var(--blue);word-break:break-all"></strong>
+</div>
+
+<label>Owner PIN<input id="m-pin" type="password" placeholder="Verify owner PIN"></label>
+<button class="sec" onclick="unlockManage()">Load Domain Settings</button>
+<output id="status-m" role="status"></output>
+
+<div id="m-body" hidden>
+<div class="box">
+<div style="font-weight:600;font-size:13px;margin-bottom:6px">Subdomains</div>
+<div class="row">
+<input id="sub-prefix" placeholder="blog" autocapitalize="off" style="flex:1">
+<span id="sub-suffix" style="color:var(--mute);font-size:13px;white-space:nowrap"></span>
+</div>
+<button class="main" onclick="createSubdomain()">Create Subdomain</button>
+<div id="sub-list" style="margin-top:10px"></div>
+</div>
+
+<details>
+<summary>Domain Records (Optional)</summary>
+<label>Target Domain / Subdomain<input id="rec-target" autocapitalize="off"></label>
+<label>CNAME Alias (optional)<input id="cname" placeholder="www.name.extension" autocapitalize="off"></label>
+<label>External IPv6 Address (optional)<input id="aaaa" placeholder="2401:4900:..." autocapitalize="off"></label>
+<label>Port (optional)<input id="port" type="number" min="1" max="65535" placeholder="9443"></label>
+<label>Encryption Key (optional)<input id="enc_key" type="password"></label>
+<button class="main" onclick="saveRecords()">Save Domain Records</button>
+</details>
+</div>
+</div>
 </section>
+
 <section id="p2" hidden>
-<label>Domain<input id="h-domain" placeholder="name.extension" autocapitalize="off"></label>
+<label>Domain ya Subdomain<input id="h-domain" placeholder="name.extension ya blog.name.extension" autocapitalize="off"></label>
 <label>Owner PIN<input id="h-pin" type="password"></label>
 <label>GitHub Repository (URL ya owner/repo)<input id="gh-repo" placeholder="https://github.com/username/repo" autocapitalize="off"></label>
 <label>Branch (optional, default main/master)<input id="gh-branch" placeholder="main" autocapitalize="off"></label>
 <button class="main" onclick="importGithub()">Import from GitHub</button>
 <output id="status2" role="status"></output>
 </section>
+
 <section id="p3" hidden>
 <button class="main" onclick="backup()">Download Registered Domains JSON</button>
 <label style="margin-top:16px">Select Backup JSON<input id="restore-file" type="file" accept=".json"></label>
@@ -268,13 +374,15 @@ output{display:block;margin-top:10px;font-size:13px;font-weight:500}
 <output id="status3" role="status"></output>
 </section>
 </aside>
+
 <script>
 const $ = id => document.getElementById(id);
 const val = id => $(id).value.trim();
 const esc = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+let managedRoot = '';
 
-function say(num, text, ok) {
-  const el = $('status' + num);
+function say(id, text, ok) {
+  const el = $(id);
   el.textContent = text || '';
   el.style.color = ok === undefined ? '' : (ok ? '#34a853' : '#ea4335');
 }
@@ -292,6 +400,14 @@ async function api(path, body) {
   }
 }
 
+function showTab(tabId) {
+  document.querySelectorAll('nav button').forEach(x => {
+    x.setAttribute('aria-selected', x.dataset.t === tabId);
+    $(x.dataset.t).hidden = x.dataset.t !== tabId;
+  });
+  if (tabId === 'p1') refreshDomains();
+}
+
 function togglePanel() {
   panel.hidden = !panel.hidden;
   if (!panel.hidden) refreshDomains();
@@ -306,7 +422,7 @@ async function render() {
   const [host, ...rest] = q.replace(/^https?:\/\//i, '').split('/');
   if (q && /^([a-z0-9-]+\.)+[a-z0-9-]+$/i.test(host)) {
     const f = document.createElement('iframe');
-    f.sandbox = 'allow-scripts allow-forms allow-modals';
+    f.sandbox = 'allow-scripts allow-forms allow-modals allow-same-origin';
     f.src = '/site/' + host.toLowerCase() + '/' + rest.join('/');
     view.append(f);
     return;
@@ -314,7 +430,7 @@ async function render() {
   const d = await api('search', {q});
   const tlds = (d.tlds || []).map(t => `<a class="chip" href="#.${encodeURIComponent(t)}">.${esc(t)}</a>`).join('');
   const list = (d.results || []).map(r =>
-    `<a class="res" href="#${encodeURIComponent(r.domain)}"><b>${esc(r.domain)}</b>${esc(r.mode)}${r.cname ? ' • ' + esc(r.cname) : ''}</a>`
+    `<a class="res" href="#${encodeURIComponent(r.domain)}"><b>${esc(r.domain)}</b>${r.github ? esc(r.github) : 'Ready'}${r.cname ? ' • ' + esc(r.cname) : ''}</a>`
   ).join('');
   view.innerHTML = '<div class="list">' + (tlds ? '<div class="tlds">' + tlds + '</div>' : '') +
     '<p style="color:var(--mute)">' + (d.results || []).length + ' domains</p>' + list + '</div>';
@@ -328,23 +444,13 @@ $('go').onsubmit = e => {
   else location.hash = h;
 };
 
-document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
-  document.querySelectorAll('nav button').forEach(x => {
-    x.setAttribute('aria-selected', x === b);
-    $(x.dataset.t).hidden = x !== b;
-  });
-  if (b.dataset.t === 'p1') refreshDomains();
-});
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => showTab(b.dataset.t));
 
-$('mode').onchange = () => $('ext').hidden = val('mode') !== 'IPV6_PORT';
-
-const fields = ['mode', 'cname', 'aaaa', 'port', 'enc_key'];
-async function save(isUpdate) {
+async function registerDomain() {
   const domain = val('domain').toLowerCase();
   const pin = val('pin');
-  const dns = Object.fromEntries(fields.map(f => [f, val(f)]));
-  const d = await api('register', {domain, pin, dns, update: isUpdate});
-  say(1, d.message, d.ok);
+  const d = await api('register', {domain, pin});
+  say('status1', d.message, d.ok);
   if (d.ok) {
     $('h-domain').value = domain;
     $('h-pin').value = pin;
@@ -363,9 +469,9 @@ async function refreshDomains() {
     `<div class="dom-item">
       <div>
         <div class="dom-name" onclick="openSite('${esc(item.domain)}')">${esc(item.domain)}</div>
-        <div class="dom-meta">${esc(item.mode)}${item.github ? ' • ' + esc(item.github) : ''}</div>
+        <div class="dom-meta">${item.sub_count ? item.sub_count + ' subdomains • ' : ''}${item.github ? esc(item.github) : 'No repo'}</div>
       </div>
-      <button class="mini-btn" onclick="selectForEdit('${esc(item.domain)}')">Edit</button>
+      <button class="mini-btn" onclick="openManage('${esc(item.domain)}')">Manage</button>
     </div>`
   ).join('');
 }
@@ -376,21 +482,100 @@ function openSite(dom) {
   render();
 }
 
-async function selectForEdit(dom) {
-  $('domain').value = dom;
-  $('h-domain').value = dom;
-  const pin = val('pin');
-  if (!pin) {
-    say(1, 'Edit karne ke liye upar Owner PIN dalein aur phir Edit dabayein.', false);
-    return;
-  }
-  const d = await api('domain', {domain: dom, pin});
-  say(1, d.message, d.ok);
+function openManage(dom) {
+  managedRoot = dom;
+  $('reg-view').hidden = true;
+  $('manage-view').hidden = false;
+  $('m-title').textContent = dom;
+  $('sub-suffix').textContent = '.' + dom;
+  $('rec-target').value = dom;
+  $('m-pin').value = val('pin');
+  $('m-body').hidden = true;
+  say('status-m', '');
+  if (val('m-pin')) unlockManage();
+}
+
+function closeManage() {
+  $('manage-view').hidden = true;
+  $('reg-view').hidden = false;
+  refreshDomains();
+}
+
+async function unlockManage() {
+  const pin = val('m-pin');
+  const d = await api('manage_info', {domain: managedRoot, pin});
+  say('status-m', d.message, d.ok);
   if (!d.ok) return;
-  fields.forEach(f => $(f).value = d.dns[f] ?? '');
-  if (!val('mode')) $('mode').value = 'BUILTIN';
-  $('mode').onchange();
-  if (d.github) $('gh-repo').value = d.github.split('@')[0];
+  $('m-body').hidden = false;
+  $('h-domain').value = managedRoot;
+  $('h-pin').value = pin;
+  renderManageData(d);
+}
+
+function renderManageData(d) {
+  const dns = d.dns || {};
+  $('cname').value = dns.cname || '';
+  $('aaaa').value = dns.aaaa || '';
+  $('port').value = dns.port || '';
+  $('enc_key').value = dns.enc_key || '';
+  const subs = d.subdomains || [];
+  $('sub-list').innerHTML = subs.length === 0
+    ? '<p class="dom-meta">Abhi koi subdomain nahi hai.</p>'
+    : subs.map(s =>
+      `<div class="dom-item">
+        <div>
+          <div class="dom-name" onclick="openSite('${esc(s.domain)}')">${esc(s.domain)}</div>
+          <div class="dom-meta">${s.github ? esc(s.github) : 'No repo'}</div>
+        </div>
+        <div class="row">
+          <button class="mini-btn" onclick="loadTargetRecords('${esc(s.domain)}')">Records</button>
+          <button class="mini-btn" onclick="deployFor('${esc(s.domain)}')">Deploy</button>
+        </div>
+      </div>`
+    ).join('');
+}
+
+async function createSubdomain() {
+  const prefix = val('sub-prefix').toLowerCase();
+  const pin = val('m-pin');
+  const d = await api('subdomain_create', {parent: managedRoot, prefix, pin});
+  say('status-m', d.message, d.ok);
+  if (d.ok) {
+    $('sub-prefix').value = '';
+    unlockManage();
+  }
+}
+
+async function loadTargetRecords(targetDom) {
+  $('rec-target').value = targetDom;
+  const d = await api('manage_info', {domain: targetDom, pin: val('m-pin')});
+  say('status-m', d.ok ? targetDom + ' records loaded.' : d.message, d.ok);
+  if (d.ok) {
+    const dns = d.dns || {};
+    $('cname').value = dns.cname || '';
+    $('aaaa').value = dns.aaaa || '';
+    $('port').value = dns.port || '';
+    $('enc_key').value = dns.enc_key || '';
+  }
+}
+
+async function saveRecords() {
+  const target = val('rec-target').toLowerCase() || managedRoot;
+  const pin = val('m-pin');
+  const dns = {
+    cname: val('cname').toLowerCase(),
+    aaaa: val('aaaa'),
+    port: val('port'),
+    enc_key: val('enc_key')
+  };
+  const d = await api('records_update', {domain: target, pin, dns});
+  say('status-m', d.message, d.ok);
+}
+
+function deployFor(targetDom) {
+  $('h-domain').value = targetDom;
+  $('h-pin').value = val('m-pin');
+  showTab('p2');
 }
 
 async function importGithub() {
@@ -398,9 +583,9 @@ async function importGithub() {
   const pin = val('h-pin');
   const repo = val('gh-repo');
   const branch = val('gh-branch');
-  say(2, 'GitHub se import ho raha hai...', true);
+  say('status2', 'GitHub se import ho raha hai...', true);
   const d = await api('github_import', {domain, pin, repo, branch});
-  say(2, d.message, d.ok);
+  say('status2', d.message, d.ok);
   if (d.ok) {
     refreshDomains();
     openSite(domain);
@@ -409,7 +594,7 @@ async function importGithub() {
 
 async function backup() {
   const d = await api('backup', {});
-  say(3, d.message, d.ok);
+  say('status3', d.message, d.ok);
   if (!d.ok) return;
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([JSON.stringify(d.data, null, 2)], {type: 'application/json'}));
@@ -419,17 +604,17 @@ async function backup() {
 
 async function restore() {
   const f = $('restore-file').files[0];
-  if (!f) return say(3, 'Pehle JSON file chunein.', false);
+  if (!f) return say('status3', 'Pehle JSON file chunein.', false);
   try {
     const parsed = JSON.parse(await f.text());
     const d = await api('restore', {data: parsed});
-    say(3, d.message, d.ok);
+    say('status3', d.message, d.ok);
     if (d.ok) {
       refreshDomains();
       render();
     }
   } catch (e) {
-    say(3, 'Valid JSON file nahi hai.', false);
+    say('status3', 'Valid JSON file nahi hai.', false);
   }
 }
 
@@ -450,7 +635,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
         if site:
-            self.send_header("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-modals")
+            self.send_header("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-modals allow-same-origin")
         self.end_headers()
         self.wfile.write(body)
 
@@ -480,18 +665,18 @@ class Handler(BaseHTTPRequestHandler):
             if not site:
                 return self.reply(True, "NXDOMAIN", cors=True, exists=False, domain=dom)
             dns = site.get("dns", {})
-            mode = dns.get("mode", "BUILTIN")
+            ext_mode = bool(dns.get("aaaa") and dns.get("port"))
             info = {
                 "exists": True,
                 "domain": name,
+                "parent": site.get("parent", ""),
                 "tld": name.rsplit(".", 1)[-1],
-                "mode": mode,
                 "cname": dns.get("cname", ""),
                 "site_url": f"/site/{quote(name)}/"
             }
-            if mode == "IPV6_PORT":
+            if ext_mode:
                 info["aaaa"] = dns.get("aaaa", "")
-                info["port"] = dns.get("port", 0)
+                info["port"] = int(dns.get("port", 0))
             return self.reply(True, "NOERROR", cors=True, **info)
 
         if path == "/api/v1/search":
@@ -503,8 +688,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not q or (name.endswith(q) if q.startswith(".") else (q in name or q in cname)):
                     results.append({
                         "domain": name,
+                        "parent": s.get("parent", ""),
                         "tld": name.rsplit(".", 1)[-1],
-                        "mode": s.get("dns", {}).get("mode", "BUILTIN"),
                         "site_url": f"/site/{quote(name)}/"
                     })
             return self.reply(True, "OK", cors=True, query=q, count=len(results), results=results)
@@ -517,21 +702,21 @@ class Handler(BaseHTTPRequestHandler):
         if not path.startswith("/site/"):
             return self.error("404", self.headers.get("Host", "localhost"), 404)
 
-        host, slash, sub = path[6:].partition("/")
+        host, slash, raw_sub = path[6:].partition("/")
         host = unquote(host).lower()
         if not slash:
             self.send_response(301)
             self.send_header("Location", f"/site/{quote(host)}/")
             self.send_header("Content-Length", "0")
             return self.end_headers()
-        sub = unquote(sub)
-        if not sub or sub.endswith("/"):
-            sub += "index.html"
+
+        sub = clean_subpath(raw_sub)
         name, site = find_site(load_db(), host)
         if not site:
             return self.error("nx", host, 404)
+
         dns = site.get("dns", {})
-        if dns.get("mode") == "IPV6_PORT":
+        if dns.get("aaaa") and dns.get("port"):
             try:
                 ext = fetch_node(dns, name, "/" + sub)
                 body = base64.b64decode(ext["b64"]) if "b64" in ext else ext["html"].encode()
@@ -544,11 +729,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.error("refused", host, 502)
             except Exception:
                 return self.error("bad", host, 502)
+            if mime.startswith("text/html"):
+                body = inject_html_runtime(body, name)
             return self.send(body, mime, site=True)
+
         entry = site.get("files", {}).get(sub)
         if not entry:
             return self.error("404", host, 404)
-        self.send(base64.b64decode(entry["b64"]), guess_mime(sub), site=True)
+        body = base64.b64decode(entry["b64"])
+        mime = guess_mime(sub)
+        if mime.startswith("text/html"):
+            body = inject_html_runtime(body, name)
+        self.send(body, mime, site=True)
 
     def do_POST(self):
         try:
@@ -571,18 +763,20 @@ class Handler(BaseHTTPRequestHandler):
             tlds = sorted({name.rsplit(".", 1)[-1] for name in db["domains"]})
             results = []
             for name, s in db["domains"].items():
-                dns = s.get("dns", {})
-                cname = dns.get("cname", "")
+                cname = s.get("dns", {}).get("cname", "")
                 if not q or (name.endswith(q) if q.startswith(".") else (q in name or q in cname)):
-                    results.append({"domain": name, "mode": dns.get("mode", "BUILTIN"), "cname": cname})
+                    results.append({"domain": name, "github": s.get("github", ""), "cname": cname})
             return self.reply(True, results=results, tlds=tlds)
 
         if path == "/api/domains":
             items = []
             for name, s in db["domains"].items():
+                if s.get("parent"):
+                    continue
+                sub_count = sum(1 for v in db["domains"].values() if v.get("parent") == name)
                 items.append({
                     "domain": name,
-                    "mode": s.get("dns", {}).get("mode", "BUILTIN"),
+                    "sub_count": sub_count,
                     "github": s.get("github", "")
                 })
             return self.reply(True, domains=items)
@@ -595,63 +789,120 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(new, dict) or not isinstance(new.get("domains"), dict):
                 return self.reply(False, "Invalid backup JSON format.")
             for name, s in new["domains"].items():
-                if not DOMAIN_RE.match(name) or not isinstance(s.get("pin_hash"), str):
+                if not DOMAIN_RE.match(name) or not isinstance(s, dict):
                     return self.reply(False, f"Invalid record: {name}")
                 for f in s.get("files", {}).values():
                     base64.b64decode(f["b64"], validate=True)
             save_db(new)
             return self.reply(True, f"{len(new['domains'])} domains restore ho gaye.")
 
-        domain = p.get("domain", "").strip().lower()
-        pin = p.get("pin", "")
-        site = db["domains"].get(domain)
-
         if path == "/api/register":
-            is_update = bool(p.get("update"))
+            domain = p.get("domain", "").strip().lower()
+            pin = p.get("pin", "")
             if not DOMAIN_RE.match(domain) or len(pin) < 4:
                 return self.reply(False, "Sahi domain (name.extension) aur 4+ PIN dalein.")
-            if not is_update and site:
+            if domain in db["domains"]:
                 return self.reply(False, "Already registered.")
-            if is_update and not site:
-                return self.reply(False, "Yeh domain abhi registered nahi hai.")
-            if site and not pin_ok(site, pin):
+            parent_name, _ = find_parent_in_db(db, domain)
+            if parent_name:
+                return self.reply(False, f"Yeh {parent_name} ka subdomain hai. Manage me jakar banayein.")
+            salt = os.urandom(16).hex()
+            db["domains"][domain] = {
+                "salt": salt,
+                "pin_hash": hash_pin(pin, salt),
+                "dns": {},
+                "files": {}
+            }
+            save_db(db)
+            return self.reply(True, f"{domain} register ho gaya.")
+
+        if path == "/api/manage_info":
+            domain = p.get("domain", "").strip().lower()
+            pin = p.get("pin", "")
+            site = db["domains"].get(domain)
+            _, owner_site = get_owner_site(db, domain)
+            if not site or not owner_site:
+                return self.reply(False, "Domain nahi mila.")
+            if not pin_ok(owner_site, pin):
                 return self.reply(False, "Galat Owner PIN.")
+            subs = [
+                {"domain": k, "github": v.get("github", "")}
+                for k, v in db["domains"].items()
+                if v.get("parent") == domain
+            ]
+            return self.reply(True, "Verified.", dns=site.get("dns", {}), github=site.get("github", ""), subdomains=subs)
 
+        if path == "/api/subdomain_create":
+            parent = p.get("parent", "").strip().lower()
+            prefix = p.get("prefix", "").strip().lower()
+            pin = p.get("pin", "")
+            root_name, owner_site = get_owner_site(db, parent)
+            if not owner_site:
+                return self.reply(False, "Parent domain nahi mila.")
+            if not pin_ok(owner_site, pin):
+                return self.reply(False, "Galat Owner PIN.")
+            if not SUB_LABEL_RE.match(prefix):
+                return self.reply(False, "Sahi subdomain naam dalein (jaise blog ya app).")
+            sub_domain = f"{prefix}.{parent}"
+            if not DOMAIN_RE.match(sub_domain):
+                return self.reply(False, "Invalid subdomain format.")
+            if sub_domain in db["domains"]:
+                return self.reply(False, "Already registered.")
+            db["domains"][sub_domain] = {
+                "parent": root_name,
+                "dns": {},
+                "files": {}
+            }
+            save_db(db)
+            return self.reply(True, f"{sub_domain} ban gaya.")
+
+        if path == "/api/records_update":
+            domain = p.get("domain", "").strip().lower()
+            pin = p.get("pin", "")
+            site = db["domains"].get(domain)
+            _, owner_site = get_owner_site(db, domain)
+            if not site or not owner_site:
+                return self.reply(False, "Domain nahi mila.")
+            if not pin_ok(owner_site, pin):
+                return self.reply(False, "Galat Owner PIN.")
             d = p.get("dns", {})
-            dns = {"mode": "IPV6_PORT" if d.get("mode") == "IPV6_PORT" else "BUILTIN", "cname": d.get("cname", "").strip().lower()}
-            c = dns["cname"]
-            if c and not (DOMAIN_RE.match(c) and c.endswith("." + domain) and c not in db["domains"]):
+            cname = d.get("cname", "").strip().lower()
+            if cname and not (DOMAIN_RE.match(cname) and cname.endswith("." + domain) and cname not in db["domains"]):
                 return self.reply(False, f"CNAME .{domain} par khatam hona chahiye aur free hona chahiye.")
-            if dns["mode"] == "IPV6_PORT":
-                ipaddress.IPv6Address(d.get("aaaa", ""))
-                dns.update(aaaa=d["aaaa"].strip(), port=int(d["port"]), enc_key=d.get("enc_key", ""))
-                if not 0 < dns["port"] < 65536 or not dns["enc_key"]:
-                    return self.reply(False, "Sahi IPv6, Port aur Encryption Key dalein.")
-
-            if not site:
-                salt = os.urandom(16).hex()
-                site = db["domains"][domain] = {"salt": salt, "pin_hash": hash_pin(pin, salt), "files": {}}
+            aaaa = d.get("aaaa", "").strip()
+            port_raw = str(d.get("port", "")).strip()
+            enc_key = d.get("enc_key", "").strip()
+            dns = {}
+            if cname:
+                dns["cname"] = cname
+            if aaaa or port_raw or enc_key:
+                if not (aaaa and port_raw and enc_key):
+                    return self.reply(False, "External node ke liye IPv6, Port aur Key teeno dalein ya sab khali chhodein.")
+                ip = ipaddress.IPv6Address(aaaa)
+                if not ip.is_global or ip.ipv4_mapped:
+                    return self.reply(False, "Sirf valid public IPv6 address dalein.")
+                port_num = int(port_raw)
+                if not 0 < port_num < 65536:
+                    return self.reply(False, "Port 1 se 65535 ke beech hona chahiye.")
+                dns.update(aaaa=str(ip), port=port_num, enc_key=enc_key)
             site["dns"] = dns
             save_db(db)
-            return self.reply(True, f"{domain} {'update' if is_update else 'register'} ho gaya.")
-
-        if not site:
-            return self.reply(False, "Yeh domain registered nahi hai.")
-        if not pin_ok(site, pin):
-            return self.reply(False, "Galat Owner PIN.")
-
-        if path == "/api/domain":
-            return self.reply(True, "Records load ho gaye.", dns=site.get("dns", {}), github=site.get("github", ""))
+            return self.reply(True, f"{domain} ke records save ho gaye.")
 
         if path == "/api/github_import":
-            repo = p.get("repo", "")
-            branch = p.get("branch", "")
-            files, ref = import_github_files(repo, branch)
+            domain = p.get("domain", "").strip().lower()
+            pin = p.get("pin", "")
+            site = db["domains"].get(domain)
+            _, owner_site = get_owner_site(db, domain)
+            if not site or not owner_site:
+                return self.reply(False, "Yeh domain ya subdomain registered nahi hai.")
+            if not pin_ok(owner_site, pin):
+                return self.reply(False, "Galat Owner PIN.")
+            files, ref = import_github_files(p.get("repo", ""), p.get("branch", ""))
             site["files"] = files
             site["github"] = ref
-            site.setdefault("dns", {})["mode"] = "BUILTIN"
             save_db(db)
-            return self.reply(True, f"{ref} se {len(files)} files import ho gayi.")
+            return self.reply(True, f"{ref} se {len(files)} files {domain} par deploy ho gayi.")
 
         self.reply(False, "Unknown request.")
 
