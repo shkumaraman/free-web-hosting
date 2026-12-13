@@ -9,7 +9,7 @@ from flask import Flask, render_template_string, request
 
 app = Flask(__name__)
 
-SITEMAP_URL = "https://filmyzila97.com/sitemap.xml"
+SITEMAP_URL = "https://filmyzilla97.com/sitemap.xml"
 BASE_URL = f"{urlparse(SITEMAP_URL).scheme}://{urlparse(SITEMAP_URL).netloc}"
 
 HEADERS = {
