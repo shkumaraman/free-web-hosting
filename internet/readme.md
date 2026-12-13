@@ -6,13 +6,14 @@ A self-contained, zero-dependency Python web gateway, custom Top-Level Domain (T
 
 ## Key Features
 
-- **Zero Third-Party Dependencies:** Runs purely on Python's built-in modules (`sqlite3`, `http.server`, `socket`, `hashlib`, `hmac`, `zipfile`, `ipaddress`). No `pip install` or `requirements.txt` needed.
+- **Zero Third-Party Dependencies:** Runs purely on Python's built-in modules (`sqlite3`, `http.server`, `socket`, `hashlib`, `hmac`, `zipfile`, `ipaddress`, `secrets`). No `pip install` or `requirements.txt` needed.
 - **Arbitrary Custom Extensions & Subdomains:** Register any domain and custom extension (`name.extension`). Root domain owners can create and manage unlimited subdomains (`blog.name.extension`) verified via PBKDF2-HMAC-SHA256 PIN authentication.
-- **Direct GitHub Repository Deployment:** Import and host static web applications (`HTML`, `CSS`, `JavaScript`, `WebAssembly .wasm`, `SVG`, `JSON`) directly from any public GitHub repository URL or `owner/repo` shorthand.
+- **Direct GitHub Repository Deployment:** Import and host static web applications (`HTML`, `CSS`, `JavaScript`, `WebAssembly .wasm`, `SVG`, `JSON`) directly from any public GitHub repository URL or `owner/repo` shorthand, with automatic directory index resolution (`folder` -> `folder/index.html`) and zip-bomb/size safeguards (up to 1,000 files, 4 MB per file, 12 MB extracted site limit).
 - **Encrypted External IPv6 + Port Routing (DANE-Style):** Point any domain or subdomain to an independent global IPv6 server and custom port. Uses **2048-bit Ephemeral Diffie-Hellman** key exchange and **Schnorr digital signatures** so the registry only stores the node's public key while traffic remains end-to-end encrypted.
-- **Strict Browser Origin Isolation:** Hosted sites render inside sandboxed iframes (`allow-scripts allow-forms allow-modals` without `allow-same-origin`), giving every domain an opaque origin alongside an isolated `postMessage` shim for per-domain `localStorage`, `sessionStorage`, and `document.cookie`.
+- **Strict Browser Origin Isolation:** Hosted sites render inside sandboxed iframes (`allow-scripts allow-forms allow-modals` without `allow-same-origin`), giving every domain an opaque origin alongside a synchronous `window.name` + `postMessage` storage shim for isolated per-domain `localStorage`, `sessionStorage`, and `document.cookie`.
+- **Full Browser Error Engine:** Built-in Chrome-style diagnostic error pages covering DNS resolution (`DNS_PROBE_FINISHED_NXDOMAIN`), certificate/key verification (`ERR_CERT_AUTHORITY_INVALID` / HTTP `526`), routing loops (`ERR_TOO_MANY_REDIRECTS` / HTTP `508`), network faults (`ERR_CONNECTION_REFUSED`, `ERR_ADDRESS_UNREACHABLE`, `ERR_CONNECTION_RESET`, `ERR_CONNECTION_TIMED_OUT`, `ERR_INVALID_RESPONSE`), and HTTP status errors (`400`, `403`, `404`, `405`, `413`, `500`).
 - **Public Browser Resolver API:** CORS-enabled JSON endpoints (`/api/v1/resolve`, `/api/v1/search`, `/api/v1/tlds`) allow custom browsers, mobile WebView shells, and browser extensions to resolve custom domains natively.
-- **SQLite WAL Storage & JSON Backup:** Uses SQLite in Write-Ahead Logging (`WAL`) mode for concurrent reads/writes, paired with one-click full database JSON export and restore.
+- **SQLite WAL Storage & Streaming Backup/Restore:** Uses SQLite in Write-Ahead Logging (`WAL`) mode for concurrent reads/writes, paired with one-click full database JSON export and streaming Blob restore (supporting up to 128 MB backups by default).
 
 ---
 
@@ -23,6 +24,15 @@ A self-contained, zero-dependency Python web gateway, custom Top-Level Domain (T
 ├── app.py          # Complete registry, browser UI, GitHub importer, crypto engine & API server
 └── registry.db     # Auto-generated SQLite database (created on first run)
 ```
+
+---
+
+## Configuration (Environment Variables)
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `PORT` | `10000` | HTTP port the gateway server listens on |
+| `MAX_RESTORE_BODY` | `134217728` (128 MB) | Maximum upload size in bytes allowed for `/api/restore` |
 
 ---
 
@@ -59,9 +69,9 @@ Open `http://localhost:10000` in your browser.
 1. In the **Registered Domains** list, click **Manage** next to your domain and enter your Owner PIN.
 2. **Subdomains:** Enter a prefix (e.g., `blog`) and click **Create Subdomain** to provision `blog.aman.bharat`.
 3. **DNS Records:** Expand **DNS Records** to configure:
-   - `CNAME Record`: Map an alias (e.g., `www.aman.bharat`) to the target host.
+   - `CNAME Record`: Map an alias (e.g., `www.aman.bharat`) to the target host (with automatic redirect loop detection).
    - `AAAA Record (IPv6)` & `Port`: Route requests to an external global IPv6 node.
-   - `Node Public Key`: Click **Generate Keypair** to create a public/private keypair. Save the public key in the registry and keep the private key on your external node.
+   - `Node Public Key (DANE)`: Click **Generate Keypair** to create a public/private keypair. Save the public key in the registry and keep the private key on your external node.
 
 ### Deploying from GitHub
 1. Open the **GitHub Deploy** tab in the menu drawer.
@@ -70,7 +80,7 @@ Open `http://localhost:10000` in your browser.
 4. Click **Import from GitHub** to fetch and publish the site immediately.
 
 ### Backup & Restore
-Open the **Backup** tab to download the full `registered_domains.json` snapshot or upload a previous backup file to restore all domains, records, and hosted files.
+Open the **Backup** tab to download the full `registered_domains.json` snapshot or select a previous backup file to restore all domains, records, and hosted files.
 
 ---
 
@@ -142,4 +152,4 @@ GET /api/v1/tlds
 
 - **Credential Protection:** Owner PINs are salted with 16 random bytes and hashed using `PBKDF2-HMAC-SHA256` (100,000 iterations) with constant-time verification (`hmac.compare_digest`).
 - **Authenticated Ephemeral Transport:** Connections to external IPv6 nodes perform a 2048-bit MODP Diffie-Hellman key exchange authenticated via Schnorr signatures against the node's registered public key, followed by SHA-256 counter-mode stream encryption and HMAC-SHA256 integrity tags.
-- **Cross-Site Isolation:** Hosted pages execute inside restricted sandboxed iframes without `allow-same-origin` privileges, preventing untrusted scripts from accessing the parent gateway DOM or other hosted domains' storage.
+- **Cross-Site Isolation & Path Hardening:** Hosted pages execute inside restricted sandboxed iframes without `allow-same-origin` privileges, preventing untrusted scripts from accessing the parent gateway DOM or other hosted domains' storage. Hidden files (`.git`, `.env`) and path traversal sequences (`..`) are blocked with `HTTP 403`.
