@@ -4,7 +4,7 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import unquote, urlencode, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -86,6 +86,26 @@ def parse_sitemap(sitemap_url):
     )
     print(f"Sitemap: {len(urls)} URLs, {failed} files failed")
     return SITEMAP_CACHE["urls"]
+
+
+TOP_CACHE = []
+
+
+def sitemap_name(url):
+    name = unquote(urlparse(url).path.rstrip("/").split("/")[-1])
+    name = re.sub(r"(\.xml)?(\.gz)?$", "", name)
+    return name.replace("-", " ").replace("_", " ") or "sitemap"
+
+
+def top_sitemaps():
+    if not TOP_CACHE:
+        is_index, locs, ok = fetch_sitemap(SITEMAP_URL)
+        if ok:
+            children = locs[:4] if is_index else [SITEMAP_URL]
+            TOP_CACHE.extend(
+                {"url": u, "name": sitemap_name(u)} for u in children
+            )
+    return TOP_CACHE
 
 
 def extract_verified_links(html, base_url):
@@ -257,6 +277,8 @@ UI_TEMPLATE = """
         .home .search { max-width: 600px; height: 48px; }
         .home .search input { border-radius: 24px 0 0 24px; }
         .home .search button { border-radius: 0 24px 24px 0; }
+        .maps { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; width: 100%; max-width: 600px; }
+        .maps .btn { flex: 1 1 0; min-width: 130px; }
 
         header { position: sticky; top: 0; z-index: 10; background: #fff; border-bottom: 1px solid #e5e5e5; padding: 8px 16px; display: flex; align-items: center; gap: 16px; }
         header .search { max-width: 600px; margin: 0 auto; height: 40px; }
@@ -321,6 +343,13 @@ UI_TEMPLATE = """
         <main class="home">
             {{ logo() }}
             {{ searchbar(true) }}
+            {% if maps %}
+                <nav class="maps" aria-label="Sitemaps">
+                    {% for m in maps %}
+                        <a class="btn" href="/?sm={{ m.url | urlencode }}" title="{{ m.url }}"><svg><use href="#link"/></svg><span>{{ m.name }}</span></a>
+                    {% endfor %}
+                </nav>
+            {% endif %}
         </main>
     {% else %}
         <header>
@@ -384,9 +413,9 @@ UI_TEMPLATE = """
                 </div>
                 {% if pages > 1 %}
                     <div class="actions" style="justify-content:center; align-items:center">
-                        {% if page > 1 %}<a class="btn" href="/?q={{ query | urlencode }}&page={{ page - 1 }}">Previous</a>{% endif %}
+                        {% if page > 1 %}<a class="btn" href="/?{{ nav }}&page={{ page - 1 }}">Previous</a>{% endif %}
                         <span class="muted">{{ page }} / {{ pages }}</span>
-                        {% if page < pages %}<a class="btn" href="/?q={{ query | urlencode }}&page={{ page + 1 }}">Next</a>{% endif %}
+                        {% if page < pages %}<a class="btn" href="/?{{ nav }}&page={{ page + 1 }}">Next</a>{% endif %}
                     </div>
                 {% endif %}
             {% endif %}
@@ -396,14 +425,33 @@ UI_TEMPLATE = """
     <script>
         const copy = document.getElementById("copy");
         if (copy) {
+            const oldCopy = (text) => {
+                const box = document.createElement("textarea");
+                box.value = text;
+                box.readOnly = true;
+                box.style.cssText = "position:fixed;top:0;left:0;opacity:0";
+                document.body.appendChild(box);
+                box.select();
+                box.setSelectionRange(0, text.length);
+                const ok = document.execCommand("copy");
+                box.remove();
+                return ok;
+            };
             copy.addEventListener("click", async () => {
                 const label = copy.querySelector("span");
+                const url = copy.dataset.url;
+                let done = false;
                 try {
-                    await navigator.clipboard.writeText(copy.dataset.url);
+                    await navigator.clipboard.writeText(url);
+                    done = true;
+                } catch (e) {
+                    done = oldCopy(url);
+                }
+                if (done) {
                     label.textContent = "Copied";
                     setTimeout(() => (label.textContent = "Copy link"), 1500);
-                } catch (e) {
-                    prompt("Copy link:", copy.dataset.url);
+                } else {
+                    prompt("Copy link:", url);
                 }
             });
         }
@@ -425,19 +473,7 @@ def render_page(**context):
     return render_template_string(UI_TEMPLATE, **values)
 
 
-@app.route("/")
-def index():
-    query = request.args.get("q", "").strip()
-
-    if not query:
-        return render_page(home=True)
-    if query.startswith(("http://", "https://")):
-        return watch(direct_url=query)
-    if query.startswith("/"):
-        return watch(direct_url=urljoin(BASE_URL, query))
-
-    urls = parse_sitemap(SITEMAP_URL)
-    results = [u for u in urls if query.lower() in unquote(u).lower()]
+def render_results(results, indexed, failed, nav, query=""):
     total = len(results)
     pages = max(1, (total + PER_PAGE - 1) // PER_PAGE)
     page = min(max(request.args.get("page", 1, type=int), 1), pages)
@@ -448,8 +484,47 @@ def index():
         total=total,
         page=page,
         pages=pages,
-        indexed=len(urls),
-        failed=SITEMAP_CACHE["failed"],
+        indexed=indexed,
+        failed=failed,
+        nav=nav,
+    )
+
+
+@app.route("/")
+def index():
+    query = request.args.get("q", "").strip()
+    sitemap = request.args.get("sm", "").strip()
+
+    if sitemap:
+        if sitemap not in [m["url"] for m in top_sitemaps()]:
+            return render_page(error="Unknown sitemap."), 404
+        is_index, locs, ok = fetch_sitemap(sitemap)
+        if is_index:
+            locs = parse_sitemap(sitemap) if sitemap == SITEMAP_URL else [
+                u
+                for child in locs
+                for u in fetch_sitemap(child)[1]
+            ]
+        locs = [u for u in locs if not JUNK_URL.search(u)]
+        return render_results(
+            locs, len(locs), int(not ok), urlencode({"sm": sitemap})
+        )
+
+    if not query:
+        return render_page(home=True, maps=top_sitemaps())
+    if query.startswith(("http://", "https://")):
+        return watch(direct_url=query)
+    if query.startswith("/"):
+        return watch(direct_url=urljoin(BASE_URL, query))
+
+    urls = parse_sitemap(SITEMAP_URL)
+    results = [u for u in urls if query.lower() in unquote(u).lower()]
+    return render_results(
+        results,
+        len(urls),
+        SITEMAP_CACHE["failed"],
+        urlencode({"q": query}),
+        query,
     )
 
 
