@@ -17,7 +17,7 @@ from flask import Flask, jsonify, render_template_string, request
 
 app = Flask(__name__)
 
-SITEMAP_URL = "https://filmyzilla97.com/sitemap.xml"
+SITEMAP_URL = "https://yoursite.com/sitemap.xml"
 BASE_URL = f"{urlparse(SITEMAP_URL).scheme}://{urlparse(SITEMAP_URL).netloc}"
 
 HEADERS = {
@@ -433,12 +433,15 @@ UI_TEMPLATE = """
         .sheet-handle { width: 38px; height: 4px; border-radius: 2px; background: #ccc; margin: 10px auto 4px; }
         .sheet-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 16px 12px; border-bottom: 1px solid #eee; }
         .sheet-list { overflow-y: auto; padding: 10px 16px 18px; display: flex; flex-direction: column; gap: 8px; }
-        .member-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-radius: 10px; background: #f6f6f6; font-size: 14px; }
-        .member-tags { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #606060; }
+        .member-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: 10px; background: #f6f6f6; font-size: 14px; }
+        .member-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .member-tags { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #606060; flex: none; }
         .tag-host { background: #0f0f0f; color: #fff; padding: 2px 7px; border-radius: 999px; font-weight: 600; }
+        .kick-btn { width: 30px; height: 30px; border: 0; border-radius: 50%; background: #fdecea; color: #c5221f; display: inline-grid; place-items: center; cursor: pointer; }
+        .kick-btn:hover { background: #fad2cf; }
+        .kick-btn svg { width: 16px; height: 16px; }
 
-        .chat-wrap { margin-top: 16px; border: 1px solid #e5e5e5; border-radius: 14px; display: flex; flex-direction: column; height: 340px; background: #fff; overflow: hidden; }
-        .chat-head { padding: 10px 14px; border-bottom: 1px solid #eee; display: flex; align-items: center; justify-content: space-between; font-size: 13px; background: #fafafa; }
+        .chat-wrap { margin-top: 16px; border: 1px solid #e5e5e5; border-radius: 14px; display: flex; flex-direction: column; height: 320px; background: #fff; overflow: hidden; }
         .chat-messages { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
         .msg { font-size: 14px; line-height: 1.4; background: #f2f2f2; padding: 8px 12px; border-radius: 12px; align-self: flex-start; max-width: 85%; overflow-wrap: anywhere; }
         .msg.me { background: #0f0f0f; color: #fff; align-self: flex-end; }
@@ -460,7 +463,7 @@ UI_TEMPLATE = """
             .search button { width: 46px; }
             .actions .btn { flex: 1; }
             .player { border-radius: 0; margin-left: -10px; margin-right: -10px; }
-            .chat-wrap { height: 300px; }
+            .chat-wrap { height: 280px; }
         }
     </style>
 </head>
@@ -477,6 +480,7 @@ UI_TEMPLATE = """
         <symbol id="link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1 1"/><path d="M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1-1"/></symbol>
         <symbol id="alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4h.01"/></symbol>
         <symbol id="users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+        <symbol id="kick" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><path d="m17 8 5 5m0-5-5 5"/></symbol>
         <symbol id="share" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.59 13.51 6.83 3.98M15.41 6.51l-6.82 3.98"/></symbol>
         <symbol id="trash" viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
         <symbol id="mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 19v3M8 22h8"/></symbol>
@@ -634,10 +638,6 @@ UI_TEMPLATE = """
                 {% endif %}
 
                 <section class="chat-wrap" id="roomChatSection" hidden>
-                    <div class="chat-head">
-                        <strong id="roomBannerTitle">Watch Room</strong>
-                        <span class="muted" id="roleHint">Host controls video</span>
-                    </div>
                     <div class="chat-messages" id="chatMessages"></div>
                     <form class="chat-bar" id="chatForm">
                         <button type="button" class="av-btn off" id="micBtn" aria-label="Toggle Mic" title="Mic Off"><svg><use href="#mic-off"/></svg></button>
@@ -655,7 +655,6 @@ UI_TEMPLATE = """
                                 <a class="btn server{% if loop.first and data.stream_url %} active{% endif %}" data-url="{{ srv }}" href="/watch?url={{ srv | urlencode }}" title="{{ srv }}"><svg><use href="#play"/></svg><span>Server {{ loop.index }}</span></a>
                             {% endfor %}
                         </div>
-                        <p class="muted" id="status" role="status" style="margin-top:8px"></p>
                     {% endif %}
 
                     {% if data.other_links %}
@@ -695,7 +694,6 @@ UI_TEMPLATE = """
         const INIT_ROOM = {{ room_info | tojson if room_info else 'null' }};
 
         const player = document.getElementById("player");
-        const status = document.getElementById("status");
         const servers = document.querySelectorAll(".server");
         let latest = 0;
         let hlsInstance = null;
@@ -797,7 +795,6 @@ UI_TEMPLATE = """
                 event.preventDefault();
                 if (roomState.id && !roomState.isHost) return;
                 const request = ++latest;
-                status.textContent = "Loading server...";
                 try {
                     const response = await fetch("/stream?url=" + encodeURIComponent(button.dataset.url));
                     const data = await response.json();
@@ -805,13 +802,10 @@ UI_TEMPLATE = """
                     if (!response.ok) throw new Error(data.error);
                     play(data);
                     servers.forEach((s) => s.classList.toggle("active", s === button));
-                    status.textContent = "";
                     if (roomState.id && roomState.isHost) {
                         pushHostControl(true);
                     }
-                } catch (e) {
-                    if (request === latest) status.textContent = "This server did not load. Try another one.";
-                }
+                } catch (e) {}
             });
         });
 
@@ -1073,9 +1067,6 @@ UI_TEMPLATE = """
             const chatSec = document.getElementById("roomChatSection");
             if (chatSec) chatSec.hidden = false;
 
-            document.getElementById("roomBannerTitle").textContent = room.title;
-            document.getElementById("roleHint").textContent = isHost ? "You are Host" : "Host controls playback";
-
             const pill = document.getElementById("syncPill");
             if (pill) {
                 pill.hidden = false;
@@ -1094,6 +1085,10 @@ UI_TEMPLATE = """
 
         function exitRoomLocal(alertMsg) {
             if (roomState.syncTimer) clearInterval(roomState.syncTimer);
+            const oldId = roomState.id;
+            if (oldId) {
+                try { sessionStorage.removeItem("sb_room_" + oldId); } catch (e) {}
+            }
             roomState.id = null;
             roomState.isHost = false;
             Object.values(roomState.peers).forEach((pc) => pc.close());
@@ -1188,6 +1183,10 @@ UI_TEMPLATE = """
                     })
                 });
                 const data = await res.json();
+                if (data.kicked) {
+                    exitRoomLocal("You were removed from the room by the host.");
+                    return;
+                }
                 if (data.deleted || res.status === 404) {
                     exitRoomLocal("Room was closed by the host.");
                     return;
@@ -1227,6 +1226,18 @@ UI_TEMPLATE = """
             setTimeout(() => { roomState.applyingRemote = false; }, 250);
         }
 
+        async function kickMember(targetPid) {
+            if (!roomState.id || !roomState.isHost) return;
+            try {
+                const res = await fetch("/api/rooms/" + encodeURIComponent(roomState.id) + "/kick", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ token: roomState.token, target_pid: targetPid })
+                });
+                if (res.ok) syncRoomTick();
+            } catch (e) {}
+        }
+
         function updateMembersUI(members) {
             const entries = Object.entries(members);
             document.getElementById("memberBadge").textContent = entries.length;
@@ -1238,13 +1249,18 @@ UI_TEMPLATE = """
                 const row = document.createElement("div");
                 row.className = "member-row";
                 const isHostMember = info.is_host;
+                const canKick = roomState.isHost && pid !== roomState.peerId;
                 row.innerHTML = `
-                    <span>${escapeHtml(info.name)} ${pid === roomState.peerId ? "(You)" : ""}</span>
+                    <span class="member-name">${escapeHtml(info.name)} ${pid === roomState.peerId ? "(You)" : ""}</span>
                     <div class="member-tags">
                         ${info.mic ? '<span>Mic On</span>' : '<span>Muted</span>'}
                         ${isHostMember ? '<span class="tag-host">Host</span>' : ''}
+                        ${canKick ? '<button type="button" class="kick-btn" aria-label="Kick" title="Kick"><svg><use href="#kick"/></svg></button>' : ''}
                     </div>
                 `;
+                if (canKick) {
+                    row.querySelector(".kick-btn").addEventListener("click", () => kickMember(pid));
+                }
                 list.appendChild(row);
 
                 if (pid !== roomState.peerId && !roomState.peers[pid] && roomState.peerId < pid) {
@@ -1678,6 +1694,7 @@ def api_create_room():
         "messages": [],
         "signals": {},
         "fails": [],
+        "kicked": set(),
     }
     touch(room, room["users"][token])
     add_message(room, system=True, text=f"{name} created the room")
@@ -1730,6 +1747,9 @@ def api_sync_room(room_id):
         room = ROOMS.get(room_id)
         if not room:
             return jsonify(deleted=True), 404
+        raw_token = str(body.get("token") or "")
+        if raw_token in room["kicked"]:
+            return jsonify(kicked=True), 403
         user = find_user(room, body)
         if not user:
             return jsonify(error="Not allowed"), 403
@@ -1758,6 +1778,32 @@ def api_sync_room(room_id):
             messages=[m for m in room["messages"] if m["id"] > last],
             signals=room["signals"].pop(pid, []),
         )
+
+
+@app.route("/api/rooms/<room_id>/kick", methods=["POST"])
+def api_kick_member(room_id):
+    body = request.get_json(silent=True) or {}
+    target_pid = str(body.get("target_pid") or "")
+    with ROOMS_LOCK:
+        room = ROOMS.get(room_id)
+        if not room:
+            return jsonify(error="Room not found"), 404
+        user = find_user(room, body)
+        if not user or not user["host"]:
+            return jsonify(error="Only host can kick"), 403
+        if target_pid == user["pid"]:
+            return jsonify(error="Cannot kick host"), 400
+        target_token = next(
+            (tok for tok, u in room["users"].items() if u["pid"] == target_pid),
+            None,
+        )
+        if target_token:
+            kicked_user = room["users"].pop(target_token)
+            room["kicked"].add(target_token)
+            room["members"].pop(target_pid, None)
+            room["signals"].pop(target_pid, None)
+            add_message(room, system=True, text=f"{kicked_user['name']} was removed")
+    return jsonify(ok=True)
 
 
 @app.route("/api/rooms/<room_id>/leave", methods=["POST"])
