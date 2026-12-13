@@ -8,7 +8,7 @@ from urllib.parse import unquote, urlencode, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
-from flask import Flask, render_template_string, request
+from flask import Flask, jsonify, render_template_string, request
 
 app = Flask(__name__)
 
@@ -88,24 +88,45 @@ def parse_sitemap(sitemap_url):
     return SITEMAP_CACHE["urls"]
 
 
-TOP_CACHE = []
+HOME_CACHE = []
+SKIP_PAGES = re.compile(
+    r"/(about|contact|privacy|terms|dmca|category|tag|author|page|login|register)([-_/.]|$)",
+    re.IGNORECASE,
+)
 
 
-def sitemap_name(url):
+def slug_name(url):
     name = unquote(urlparse(url).path.rstrip("/").split("/")[-1])
-    name = re.sub(r"(\.xml)?(\.gz)?$", "", name)
-    return name.replace("-", " ").replace("_", " ") or "sitemap"
+    name = re.sub(r"\.(html?|php)$", "", name)
+    return clean_text(name.replace("-", " ").replace("_", " ")) or url
 
 
-def top_sitemaps():
-    if not TOP_CACHE:
-        is_index, locs, ok = fetch_sitemap(SITEMAP_URL)
-        if ok:
-            children = locs[:4] if is_index else [SITEMAP_URL]
-            TOP_CACHE.extend(
-                {"url": u, "name": sitemap_name(u)} for u in children
-            )
-    return TOP_CACHE
+def page_card(url):
+    name = ""
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=8, stream=True)
+        try:
+            if "text/html" in resp.headers.get("Content-Type", "").lower():
+                soup = BeautifulSoup(resp.text, "html.parser")
+                if resp.ok and soup.title and soup.title.string:
+                    name = clean_text(soup.title.string)
+        finally:
+            resp.close()
+    except requests.RequestException as e:
+        print(f"Page error ({url}): {e}")
+    return {"url": url, "name": name or slug_name(url)}
+
+
+def home_videos():
+    if not HOME_CACHE:
+        pages = [
+            u
+            for u in parse_sitemap(SITEMAP_URL)
+            if urlparse(u).path.strip("/") and not SKIP_PAGES.search(u)
+        ][:4]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            HOME_CACHE.extend(pool.map(page_card, pages))
+    return HOME_CACHE
 
 
 def extract_verified_links(html, base_url):
@@ -277,8 +298,13 @@ UI_TEMPLATE = """
         .home .search { max-width: 600px; height: 48px; }
         .home .search input { border-radius: 24px 0 0 24px; }
         .home .search button { border-radius: 0 24px 24px 0; }
-        .maps { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; width: 100%; max-width: 600px; }
-        .maps .btn { flex: 1 1 0; min-width: 130px; }
+        .videos { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; width: 100%; max-width: 700px; }
+        .video-card { flex: 1 1 0; min-width: 140px; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 16px 10px; border-radius: 12px; background: #f2f2f2; text-align: center; }
+        .video-card:hover { background: #e5e5e5; }
+        .video-card svg { width: 40px; height: 40px; }
+        .video-card span { min-width: 0; max-width: 100%; font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+        .btn.active { background: #0f0f0f; color: #fff; }
+        [hidden] { display: none !important; }
 
         header { position: sticky; top: 0; z-index: 10; background: #fff; border-bottom: 1px solid #e5e5e5; padding: 8px 16px; display: flex; align-items: center; gap: 16px; }
         header .search { max-width: 600px; margin: 0 auto; height: 40px; }
@@ -322,6 +348,7 @@ UI_TEMPLATE = """
         <symbol id="logo" viewBox="0 0 24 24"><rect x="1" y="4" width="22" height="16" rx="5"/><path d="M10 8.5v7l6-3.5z" fill="#fff"/></symbol>
         <symbol id="search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></symbol>
         <symbol id="play" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></symbol>
+        <symbol id="video" viewBox="0 0 24 24"><rect x="2" y="5" width="14" height="14" rx="3"/><path d="m16 10 6-3.5v11L16 14"/></symbol>
         <symbol id="copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a1 1 0 0 1 1-1h10"/></symbol>
         <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 21h16"/></symbol>
         <symbol id="link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1 1"/><path d="M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1-1"/></symbol>
@@ -339,16 +366,22 @@ UI_TEMPLATE = """
         </form>
     {% endmacro %}
 
+    {% macro copybutton() %}
+        <button type="button" class="btn" id="copy"><svg><use href="#copy"/></svg><span>Copy link</span></button>
+    {% endmacro %}
+
     {% if home %}
         <main class="home">
             {{ logo() }}
             {{ searchbar(true) }}
-            {% if maps %}
-                <nav class="maps" aria-label="Sitemaps">
-                    {% for m in maps %}
-                        <a class="btn" href="/?sm={{ m.url | urlencode }}" title="{{ m.url }}"><svg><use href="#link"/></svg><span>{{ m.name }}</span></a>
+            {% if videos %}
+                <nav class="videos" aria-label="Videos">
+                    {% for v in videos %}
+                        <a class="video-card" href="/watch?url={{ v.url | urlencode }}" title="{{ v.name }}"><svg><use href="#video"/></svg><span>{{ v.name }}</span></a>
                     {% endfor %}
                 </nav>
+            {% else %}
+                <p class="muted">Videos could not be loaded from the sitemap.</p>
             {% endif %}
         </main>
     {% else %}
@@ -364,7 +397,7 @@ UI_TEMPLATE = """
 
             {% if data %}
                 {% if data.stream_url %}
-                    <div class="player">
+                    <div class="player" id="player">
                         {% if data.media_kind == 'audio' %}
                             <div class="audio"><audio controls autoplay referrerpolicy="no-referrer" src="{{ data.stream_url }}"></audio></div>
                         {% else %}
@@ -372,23 +405,26 @@ UI_TEMPLATE = """
                         {% endif %}
                     </div>
                     <h1>{{ data.title }}</h1>
-                    <div class="url" title="{{ data.stream_url }}">{{ data.stream_url }}</div>
+                    <div class="url" id="url" title="{{ data.stream_url }}">{{ data.stream_url }}</div>
                     <div class="actions">
-                        <button type="button" class="btn" id="copy" data-url="{{ data.stream_url }}"><svg><use href="#copy"/></svg><span>Copy link</span></button>
-                        <a class="btn primary" href="{{ data.stream_url }}" target="_blank" rel="noreferrer" download><svg><use href="#download"/></svg><span>Download</span></a>
+                        {{ copybutton() }}
+                        <a class="btn primary" id="download" href="{{ data.stream_url }}" target="_blank" rel="noreferrer" download><svg><use href="#download"/></svg><span>Download</span></a>
                     </div>
                 {% else %}
+                    <div class="player" id="player" hidden></div>
                     <h1>{{ data.title }}</h1>
                     {% if data.thumbnail %}<img src="{{ data.thumbnail }}" class="thumb" alt="" referrerpolicy="no-referrer">{% endif %}
+                    <div class="actions">{{ copybutton() }}</div>
                 {% endif %}
 
                 {% if data.verified_servers %}
                     <h2>Servers ({{ data.verified_servers|length }})</h2>
                     <div class="actions">
                         {% for srv in data.verified_servers %}
-                            <a class="btn" href="/watch?url={{ srv | urlencode }}" title="{{ srv }}"><svg><use href="#play"/></svg><span>Server {{ loop.index }}</span></a>
+                            <a class="btn server{% if loop.first and data.stream_url %} active{% endif %}" data-url="{{ srv }}" href="/watch?url={{ srv | urlencode }}" title="{{ srv }}"><svg><use href="#play"/></svg><span>Server {{ loop.index }}</span></a>
                         {% endfor %}
                     </div>
+                    <p class="muted" id="status" role="status" style="margin-top:8px"></p>
                 {% endif %}
 
                 {% if data.other_links %}
@@ -423,38 +459,82 @@ UI_TEMPLATE = """
     {% endif %}
 
     <script>
+        const player = document.getElementById("player");
+        const status = document.getElementById("status");
+        const servers = document.querySelectorAll(".server");
+        let latest = 0;
+
+        function play(data) {
+            const audio = data.media_kind === "audio";
+            const media = document.createElement(audio ? "audio" : "video");
+            media.controls = true;
+            media.autoplay = true;
+            media.setAttribute("playsinline", "");
+            media.setAttribute("referrerpolicy", "no-referrer");
+            media.src = data.stream_url;
+            if (audio) {
+                const box = document.createElement("div");
+                box.className = "audio";
+                box.appendChild(media);
+                player.replaceChildren(box);
+            } else {
+                player.replaceChildren(media);
+            }
+            player.hidden = false;
+            media.play().catch(() => {});
+            const url = document.getElementById("url");
+            const download = document.getElementById("download");
+            if (url) url.textContent = url.title = data.stream_url;
+            if (download) download.href = data.stream_url;
+        }
+
         const copy = document.getElementById("copy");
         if (copy) {
-            const oldCopy = (text) => {
-                const box = document.createElement("textarea");
-                box.value = text;
-                box.readOnly = true;
-                box.style.cssText = "position:fixed;top:0;left:0;opacity:0";
-                document.body.appendChild(box);
-                box.select();
-                box.setSelectionRange(0, text.length);
-                const ok = document.execCommand("copy");
-                box.remove();
-                return ok;
-            };
             copy.addEventListener("click", async () => {
+                const link = window.location.href;
                 const label = copy.querySelector("span");
-                const url = copy.dataset.url;
                 let done = false;
                 try {
-                    await navigator.clipboard.writeText(url);
+                    await navigator.clipboard.writeText(link);
                     done = true;
                 } catch (e) {
-                    done = oldCopy(url);
+                    const box = document.createElement("textarea");
+                    box.value = link;
+                    box.readOnly = true;
+                    box.style.cssText = "position:fixed;top:0;left:0;opacity:0";
+                    document.body.appendChild(box);
+                    box.select();
+                    box.setSelectionRange(0, link.length);
+                    done = document.execCommand("copy");
+                    box.remove();
                 }
                 if (done) {
                     label.textContent = "Copied";
                     setTimeout(() => (label.textContent = "Copy link"), 1500);
                 } else {
-                    prompt("Copy link:", url);
+                    prompt("Copy link:", link);
                 }
             });
         }
+
+        servers.forEach((button) => {
+            button.addEventListener("click", async (event) => {
+                event.preventDefault();
+                const request = ++latest;
+                status.textContent = "Loading server...";
+                try {
+                    const response = await fetch("/stream?url=" + encodeURIComponent(button.dataset.url));
+                    const data = await response.json();
+                    if (request !== latest) return;
+                    if (!response.ok) throw new Error(data.error);
+                    play(data);
+                    servers.forEach((s) => s.classList.toggle("active", s === button));
+                    status.textContent = "";
+                } catch (e) {
+                    if (request === latest) status.textContent = "This server did not load. Try another one.";
+                }
+            });
+        });
     </script>
 </body>
 </html>
@@ -493,25 +573,9 @@ def render_results(results, indexed, failed, nav, query=""):
 @app.route("/")
 def index():
     query = request.args.get("q", "").strip()
-    sitemap = request.args.get("sm", "").strip()
-
-    if sitemap:
-        if sitemap not in [m["url"] for m in top_sitemaps()]:
-            return render_page(error="Unknown sitemap."), 404
-        is_index, locs, ok = fetch_sitemap(sitemap)
-        if is_index:
-            locs = parse_sitemap(sitemap) if sitemap == SITEMAP_URL else [
-                u
-                for child in locs
-                for u in fetch_sitemap(child)[1]
-            ]
-        locs = [u for u in locs if not JUNK_URL.search(u)]
-        return render_results(
-            locs, len(locs), int(not ok), urlencode({"sm": sitemap})
-        )
 
     if not query:
-        return render_page(home=True, maps=top_sitemaps())
+        return render_page(home=True, videos=home_videos())
     if query.startswith(("http://", "https://")):
         return watch(direct_url=query)
     if query.startswith("/"):
@@ -525,6 +589,23 @@ def index():
         SITEMAP_CACHE["failed"],
         urlencode({"q": query}),
         query,
+    )
+
+
+@app.route("/stream")
+def stream():
+    url = request.args.get("url", "").strip()
+    if not url.startswith(("http://", "https://")):
+        return jsonify(error="Invalid URL"), 400
+    try:
+        data = resolve_page_or_media(url)
+    except Exception as e:
+        print(f"Stream error: {e}")
+        return jsonify(error="Could not load this server"), 502
+    if not data["stream_url"]:
+        return jsonify(error="No media found"), 404
+    return jsonify(
+        stream_url=data["stream_url"], media_kind=data["media_kind"]
     )
 
 
