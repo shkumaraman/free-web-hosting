@@ -1,73 +1,103 @@
-import os, re, io, json, socket, hashlib, hmac, base64, threading, mimetypes, ipaddress, html, zipfile, posixpath
+import os, re, io, json, socket, hashlib, hmac, base64, threading, mimetypes, ipaddress, html, zipfile, posixpath, sqlite3, secrets
 import urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 PORT = int(os.environ.get("PORT", 10000))
-DB_FILE = "registry.json"
+DB_FILE = "registry.db"
 LOCK = threading.RLock()
 MAX_BODY = 16 * 1024 * 1024
 DOMAIN_RE = re.compile(r"^(?=.{3,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{1,63}$")
 SUB_LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 
+DH_P = int(
+    "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74"
+    "020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F1437"
+    "4FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED"
+    "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF05"
+    "98DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB"
+    "9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B"
+    "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF695581718"
+    "3995497CEA956AE515D2261898FA051015728E5A8AACAA68FFFFFFFFFFFFFFFF", 16
+)
+DH_G = 2
+DH_Q = (DH_P - 1) // 2
 
-def load_db():
+
+def get_db():
+    conn = sqlite3.connect(DB_FILE, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def init_db():
     with LOCK:
-        if not os.path.exists(DB_FILE):
-            return {"domains": {}}
-        with open(DB_FILE, encoding="utf-8") as f:
-            return json.load(f)
-
-
-def save_db(db):
-    with LOCK:
-        tmp = DB_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(db, f)
-        os.replace(tmp, DB_FILE)
+        conn = get_db()
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS domains (
+                domain TEXT PRIMARY KEY,
+                parent TEXT DEFAULT '',
+                salt TEXT DEFAULT '',
+                pin_hash TEXT DEFAULT '',
+                github TEXT DEFAULT '',
+                dns_json TEXT DEFAULT '{}',
+                files_json TEXT DEFAULT '{}'
+            );
+            CREATE INDEX IF NOT EXISTS idx_parent ON domains(parent);
+        """)
+        conn.commit()
+        conn.close()
 
 
 def hash_pin(pin, salt):
     return hashlib.pbkdf2_hmac("sha256", pin.encode(), bytes.fromhex(salt), 100_000).hex()
 
 
-def pin_ok(site, pin):
-    if not site or not pin:
+def pin_ok(row, pin):
+    if not row or not pin:
         return False
-    if "salt" in site:
-        got = hash_pin(pin, site["salt"])
-    else:
-        got = hashlib.sha256(pin.encode()).hexdigest()
-    return hmac.compare_digest(got, site.get("pin_hash", ""))
+    salt = row["salt"]
+    got = hash_pin(pin, salt) if salt else hashlib.sha256(pin.encode()).hexdigest()
+    return hmac.compare_digest(got, row["pin_hash"] or "")
 
 
-def get_owner_site(db, domain):
-    domains = db["domains"]
-    site = domains.get(domain)
-    if not site:
+def fetch_row(conn, domain):
+    return conn.execute("SELECT * FROM domains WHERE domain = ?", (domain,)).fetchone()
+
+
+def get_owner_row(conn, domain):
+    row = fetch_row(conn, domain)
+    if not row:
         return None, None
-    parent = site.get("parent")
-    if parent and parent in domains:
-        return parent, domains[parent]
-    return domain, site
+    parent = row["parent"]
+    if parent:
+        prow = fetch_row(conn, parent)
+        if prow:
+            return parent, prow
+    return domain, row
 
 
-def find_parent_in_db(db, domain):
+def find_parent_in_db(conn, domain):
     parts = domain.split(".")
     for i in range(1, len(parts) - 1):
         cand = ".".join(parts[i:])
-        if cand in db["domains"]:
-            root_name, root_site = get_owner_site(db, cand)
-            return root_name, root_site
+        row = fetch_row(conn, cand)
+        if row:
+            return get_owner_row(conn, cand)
     return None, None
 
 
-def find_site(db, host):
-    if host in db["domains"]:
-        return host, db["domains"][host]
-    for name, site in db["domains"].items():
-        if host and site.get("dns", {}).get("cname") == host:
-            return name, site
+def find_site(conn, host):
+    row = fetch_row(conn, host)
+    if row:
+        return host, row
+    for r in conn.execute("SELECT * FROM domains"):
+        dns = json.loads(r["dns_json"] or "{}")
+        if host and dns.get("cname") == host:
+            return r["domain"], r
     return None, None
 
 
@@ -89,32 +119,44 @@ def clean_subpath(raw_sub):
     return norm
 
 
-def storage_shim(domain):
-    dom_json = json.dumps(domain)
+def isolated_runtime_shim(base_origin, domain):
+    base_url = f"{base_origin}/site/{quote(domain)}/"
     return (
-        f'<base href="/site/{quote(domain)}/">'
-        f'<script>(function(){{const P="ns_"+{dom_json}+":";'
-        f'function mk(st){{return{{get length(){{let c=0;for(let i=0;i<st.length;i++)if(st.key(i).startsWith(P))c++;return c}},'
-        f'key(n){{let k=[];for(let i=0;i<st.length;i++)if(st.key(i).startsWith(P))k.push(st.key(i).slice(P.length));return k[n]??null}},'
-        f'getItem(k){{return st.getItem(P+k)}},setItem(k,v){{st.setItem(P+k,String(v))}},removeItem(k){{st.removeItem(P+k)}},'
-        f'clear(){{let k=[];for(let i=0;i<st.length;i++)if(st.key(i).startsWith(P))k.push(st.key(i));k.forEach(x=>st.removeItem(x))}}}}}}'
-        f'try{{const ls=mk(window.localStorage),ss=mk(window.sessionStorage);'
-        f'Object.defineProperty(window,"localStorage",{{value:ls}});Object.defineProperty(window,"sessionStorage",{{value:ss}});'
-        f'const CK=P+"__cookies__";Object.defineProperty(document,"cookie",{{configurable:true,'
-        f'get(){{const m=JSON.parse(window.localStorage.getItem(CK)||"{{}}");const now=Date.now();let out=[],ch=false;'
-        f'for(const[k,v]of Object.entries(m)){{if(v.e&&v.e<now){{delete m[k];ch=true}}else out.push(k+"="+v.v)}}'
-        f'if(ch)window.localStorage.setItem(CK,JSON.stringify(m));return out.join("; ")}},'
-        f'set(s){{const parts=String(s).split(";");const[kv,...attrs]=parts;const eq=kv.indexOf("=");if(eq<1)return;'
-        f'const k=kv.slice(0,eq).trim(),v=kv.slice(eq+1).trim();const m=JSON.parse(window.localStorage.getItem(CK)||"{{}}");let exp=0;'
-        f'for(const a of attrs){{const t=a.trim().toLowerCase();if(t.startsWith("max-age=")){{const sec=parseInt(t.slice(8),10);if(!isNaN(sec))exp=sec<=0?1:Date.now()+sec*1000}}'
-        f'else if(t.startsWith("expires=")){{const d=Date.parse(a.trim().slice(8));if(!isNaN(d))exp=d}}}}'
-        f'if(exp===1||exp&&exp<Date.now())delete m[k];else m[k]={{v,e:exp}};window.localStorage.setItem(CK,JSON.stringify(m))}}}})}}catch(e){{}}}})();</script>'
+        f'<base href="{html.escape(base_url, quote=True)}">'
+        '<script>(function(){'
+        'let cache={ls:{},ss:{},ck:{}};'
+        'function sync(){try{window.parent.postMessage({__bharat_storage:1,state:cache},"*")}catch(e){}}'
+        'window.addEventListener("message",function(ev){if(ev.data&&ev.data.__bharat_init){cache=ev.data.state||{ls:{},ss:{},ck:{}}}});'
+        'function mk(bucket){return{'
+        'get length(){return Object.keys(cache[bucket]).length},'
+        'key(n){return Object.keys(cache[bucket])[n]??null},'
+        'getItem(k){return Object.prototype.hasOwnProperty.call(cache[bucket],k)?cache[bucket][k]:null},'
+        'setItem(k,v){cache[bucket][String(k)]=String(v);sync()},'
+        'removeItem(k){delete cache[bucket][String(k)];sync()},'
+        'clear(){cache[bucket]={};sync()}'
+        '}};'
+        'try{'
+        'Object.defineProperty(window,"localStorage",{value:mk("ls")});'
+        'Object.defineProperty(window,"sessionStorage",{value:mk("ss")});'
+        'Object.defineProperty(document,"cookie",{configurable:true,'
+        'get(){const now=Date.now();let out=[],ch=false;'
+        'for(const[k,v]of Object.entries(cache.ck)){if(v.e&&v.e<now){delete cache.ck[k];ch=true}else out.push(k+"="+v.v)}'
+        'if(ch)sync();return out.join("; ")},'
+        'set(s){const parts=String(s).split(";");const[kv,...attrs]=parts;const eq=kv.indexOf("=");if(eq<1)return;'
+        'const k=kv.slice(0,eq).trim(),v=kv.slice(eq+1).trim();let exp=0;'
+        'for(const a of attrs){const t=a.trim().toLowerCase();'
+        'if(t.startsWith("max-age=")){const sec=parseInt(t.slice(8),10);if(!isNaN(sec))exp=sec<=0?1:Date.now()+sec*1000}'
+        'else if(t.startsWith("expires=")){const d=Date.parse(a.trim().slice(8));if(!isNaN(d))exp=d}}'
+        'if(exp===1||(exp&&exp<Date.now()))delete cache.ck[k];else cache.ck[k]={v,e:exp};sync()}'
+        '});'
+        '}catch(e){}'
+        '})();</script>'
     )
 
 
-def inject_html_runtime(raw_bytes, domain):
+def inject_html_runtime(raw_bytes, base_origin, domain):
     text = raw_bytes.decode("utf-8", errors="replace")
-    shim = storage_shim(domain)
+    shim = isolated_runtime_shim(base_origin, domain)
     if "<head>" in text:
         text = text.replace("<head>", "<head>" + shim, 1)
     elif "<html" in text:
@@ -123,6 +165,27 @@ def inject_html_runtime(raw_bytes, domain):
     else:
         text = shim + text
     return text.encode("utf-8")
+
+
+def generate_keypair():
+    priv = secrets.randbelow(DH_Q - 2) + 2
+    pub = pow(DH_G, priv, DH_P)
+    return format(priv, "x"), format(pub, "x")
+
+
+def verify_schnorr(pub_hex, msg_bytes, sig_hex):
+    pub = int(pub_hex, 16)
+    if not (2 <= pub <= DH_P - 2) or pow(pub, DH_Q, DH_P) != 1:
+        return False
+    r_hex, s_hex = sig_hex.split(":", 1)
+    r = int(r_hex, 16)
+    s = int(s_hex, 16)
+    if not (2 <= r <= DH_P - 2) or not (1 <= s < DH_Q):
+        return False
+    e = int.from_bytes(hashlib.sha256(r.to_bytes(256, "big") + pub.to_bytes(256, "big") + msg_bytes).digest(), "big") % DH_Q
+    lhs = pow(DH_G, s, DH_P)
+    rhs = (r * pow(pub, e, DH_P)) % DH_P
+    return lhs == rhs
 
 
 def cipher(data, nonce, key):
@@ -147,22 +210,46 @@ def fetch_node(dns, domain, path):
     ip = ipaddress.IPv6Address(dns["aaaa"])
     if not ip.is_global or ip.ipv4_mapped:
         raise ValueError("Only global IPv6 addresses are allowed")
-    key = dns["enc_key"].encode()
-    nonce = os.urandom(16)
-    enc = cipher(json.dumps({"domain": domain, "path": path}).encode(), nonce, key)
-    packet = nonce + hmac.new(key, nonce + enc, hashlib.sha256).digest() + enc
+    pub_hex = dns["pub_key"]
+    eph_priv = secrets.randbelow(DH_Q - 2) + 2
+    eph_pub = pow(DH_G, eph_priv, DH_P)
+    client_nonce = os.urandom(16)
+
+    hello = json.dumps({"eph_pub": format(eph_pub, "x"), "nonce": client_nonce.hex()}).encode()
     with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
-        s.settimeout(5)
+        s.settimeout(6)
         s.connect((str(ip), int(dns["port"])))
-        s.sendall(len(packet).to_bytes(4, "big") + packet)
-        size = int.from_bytes(recv_exact(s, 4), "big")
-        if not 48 <= size <= MAX_BODY:
+        s.sendall(len(hello).to_bytes(4, "big") + hello)
+
+        hs_len = int.from_bytes(recv_exact(s, 4), "big")
+        if not 64 <= hs_len <= 16384:
+            raise ValueError("Invalid handshake size")
+        hs = json.loads(recv_exact(s, hs_len))
+        srv_eph = int(hs["eph_pub"], 16)
+        if not (2 <= srv_eph <= DH_P - 2) or pow(srv_eph, DH_Q, DH_P) != 1:
+            raise ValueError("Invalid server ephemeral key")
+
+        transcript = eph_pub.to_bytes(256, "big") + srv_eph.to_bytes(256, "big") + client_nonce
+        if not verify_schnorr(pub_hex, transcript, hs["sig"]):
+            raise ValueError("Node public key signature verification failed")
+
+        shared_secret = pow(srv_eph, eph_priv, DH_P).to_bytes(256, "big")
+        session_key = hashlib.sha256(shared_secret + client_nonce).digest()
+
+        req_nonce = os.urandom(16)
+        enc = cipher(json.dumps({"domain": domain, "path": path}).encode(), req_nonce, session_key)
+        pkt = req_nonce + hmac.new(session_key, req_nonce + enc, hashlib.sha256).digest() + enc
+        s.sendall(len(pkt).to_bytes(4, "big") + pkt)
+
+        resp_len = int.from_bytes(recv_exact(s, 4), "big")
+        if not 48 <= resp_len <= MAX_BODY:
             raise ValueError("Invalid response size")
-        resp = recv_exact(s, size)
+        resp = recv_exact(s, resp_len)
+
     r_nonce, tag, body = resp[:16], resp[16:48], resp[48:]
-    if not hmac.compare_digest(tag, hmac.new(key, r_nonce + body, hashlib.sha256).digest()):
-        raise ValueError("HMAC verification failed")
-    return json.loads(cipher(body, r_nonce, key))
+    if not hmac.compare_digest(tag, hmac.new(session_key, r_nonce + body, hashlib.sha256).digest()):
+        raise ValueError("Session HMAC mismatch")
+    return json.loads(cipher(body, r_nonce, session_key))
 
 
 def parse_github_input(repo_input, branch_input):
@@ -259,8 +346,9 @@ UI = r"""<!DOCTYPE html>
 *{box-sizing:border-box}[hidden]{display:none!important}
 body{margin:0;height:100dvh;display:flex;flex-direction:column;font:14px system-ui,sans-serif;background:var(--bg);color:var(--fg)}
 header{display:flex;align-items:center;gap:4px;padding:8px;background:var(--bar)}header form{flex:1;display:flex;min-width:0}
-input,button{font:inherit;color:inherit}
-input{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px}
+input,textarea,button{font:inherit;color:inherit}
+input,textarea{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px}
+textarea{font-family:monospace;font-size:12px;min-height:68px}
 #addr{border-radius:20px;padding:8px 16px}
 button{cursor:pointer;background:none;border:0;border-radius:18px;padding:7px;display:inline-flex;align-items:center;justify-content:center}
 button:hover{background:rgba(128,128,128,0.14)}
@@ -351,7 +439,14 @@ summary{cursor:pointer;font-weight:600;font-size:13px;user-select:none}
 <label>CNAME Record<input id="cname" placeholder="www.example.extension" autocapitalize="off"></label>
 <label>AAAA Record (IPv6)<input id="aaaa" placeholder="2401:4900:..." autocapitalize="off"></label>
 <label>Port<input id="port" type="number" min="1" max="65535" placeholder="9443"></label>
-<label>Encryption Key<input id="enc_key" type="password"></label>
+<div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px">
+<span style="color:var(--mute);font-size:13px">Node Public Key (DANE)</span>
+<button class="mini-btn" type="button" onclick="genKeys()">Generate Keypair</button>
+</div>
+<textarea id="pub_key" placeholder="Hex public key"></textarea>
+<div id="priv-box" hidden>
+<label>Node Private Key (Save on your server; not stored in registry)<textarea id="priv_key" readonly></textarea></label>
+</div>
 <button class="main" onclick="saveRecords()">Save DNS Records</button>
 <button class="sec" onclick="clearRecords()">Clear DNS Records</button>
 </details>
@@ -381,6 +476,7 @@ const $ = id => document.getElementById(id);
 const val = id => $(id).value.trim();
 const esc = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
 let managedRoot = '';
+let activeHost = '';
 
 function say(id, text, ok) {
   const el = $(id);
@@ -414,17 +510,40 @@ function togglePanel() {
   if (!panel.hidden) refreshDomains();
 }
 
+function storageKeyFor(host) {
+  return 'isolated_origin_state:' + host;
+}
+
+window.addEventListener('message', ev => {
+  if (!activeHost || !ev.data || !ev.data.__bharat_storage) return;
+  try {
+    localStorage.setItem(storageKeyFor(activeHost), JSON.stringify(ev.data.state || {}));
+  } catch (e) {}
+});
+
 async function render() {
   const q = decodeURIComponent(location.hash.slice(1));
   $('addr').value = q;
   document.title = q || 'New Tab';
   const view = $('view');
   view.innerHTML = '';
+  activeHost = '';
   const [host, ...rest] = q.replace(/^https?:\/\//i, '').split('/');
   if (q && /^([a-z0-9-]+\.)+[a-z0-9-]+$/i.test(host)) {
+    activeHost = host.toLowerCase();
     const f = document.createElement('iframe');
-    f.sandbox = 'allow-scripts allow-forms allow-modals allow-same-origin';
-    f.src = '/site/' + host.toLowerCase() + '/' + rest.join('/');
+    f.sandbox = 'allow-scripts allow-forms allow-modals';
+    f.src = '/site/' + activeHost + '/' + rest.join('/');
+    f.onload = () => {
+      let state = {ls: {}, ss: {}, ck: {}};
+      try {
+        const saved = localStorage.getItem(storageKeyFor(activeHost));
+        if (saved) state = JSON.parse(saved);
+      } catch (e) {}
+      try {
+        f.contentWindow.postMessage({__bharat_init: 1, state}, '*');
+      } catch (e) {}
+    };
     view.append(f);
     return;
   }
@@ -492,6 +611,7 @@ function openManage(dom) {
   $('rec-target').value = dom;
   $('m-pin').value = val('pin');
   $('m-body').hidden = true;
+  $('priv-box').hidden = true;
   say('status-m', '');
   if (val('m-pin')) unlockManage();
 }
@@ -518,7 +638,7 @@ function renderManageData(d) {
   $('cname').value = dns.cname || '';
   $('aaaa').value = dns.aaaa || '';
   $('port').value = dns.port || '';
-  $('enc_key').value = dns.enc_key || '';
+  $('pub_key').value = dns.pub_key || '';
   const subs = d.subdomains || [];
   $('sub-list').innerHTML = subs.length === 0
     ? '<p class="dom-meta">No subdomains created yet.</p>'
@@ -549,6 +669,7 @@ async function createSubdomain() {
 
 async function loadTargetRecords(targetDom) {
   $('rec-target').value = targetDom;
+  $('priv-box').hidden = true;
   const d = await api('manage_info', {domain: targetDom, pin: val('m-pin')});
   say('status-m', d.ok ? 'Loaded DNS records for ' + targetDom + '.' : d.message, d.ok);
   if (d.ok) {
@@ -556,8 +677,17 @@ async function loadTargetRecords(targetDom) {
     $('cname').value = dns.cname || '';
     $('aaaa').value = dns.aaaa || '';
     $('port').value = dns.port || '';
-    $('enc_key').value = dns.enc_key || '';
+    $('pub_key').value = dns.pub_key || '';
   }
+}
+
+async function genKeys() {
+  const d = await api('keygen', {});
+  if (!d.ok) return;
+  $('pub_key').value = d.pub_key;
+  $('priv_key').value = d.priv_key;
+  $('priv-box').hidden = false;
+  say('status-m', 'Keypair generated. Save DNS records and keep the Private Key on your node.', true);
 }
 
 async function saveRecords() {
@@ -567,7 +697,7 @@ async function saveRecords() {
     cname: val('cname').toLowerCase(),
     aaaa: val('aaaa'),
     port: val('port'),
-    enc_key: val('enc_key')
+    pub_key: val('pub_key').toLowerCase()
   };
   const d = await api('records_update', {domain: target, pin, dns});
   say('status-m', d.message, d.ok);
@@ -577,7 +707,8 @@ async function clearRecords() {
   $('cname').value = '';
   $('aaaa').value = '';
   $('port').value = '';
-  $('enc_key').value = '';
+  $('pub_key').value = '';
+  $('priv-box').hidden = true;
   await saveRecords();
 }
 
@@ -634,6 +765,11 @@ render();
 class Handler(BaseHTTPRequestHandler):
     timeout = 20
 
+    def base_origin(self):
+        proto = self.headers.get("X-Forwarded-Proto", "http").split(",")[0].strip()
+        host = self.headers.get("Host", f"localhost:{PORT}")
+        return f"{proto}://{host}"
+
     def send(self, body, mime, status=200, site=False, cors=False):
         self.send_response(status)
         self.send_header("Content-Type", mime)
@@ -644,7 +780,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
         if site:
-            self.send_header("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-modals allow-same-origin")
+            self.send_header("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-modals")
         self.end_headers()
         self.wfile.write(body)
 
@@ -669,16 +805,19 @@ class Handler(BaseHTTPRequestHandler):
             dom = qs.get("domain", [""])[0].strip().lower()
             if not dom:
                 return self.reply(False, "Domain parameter is required.", status=400, cors=True)
-            db = load_db()
-            name, site = find_site(db, dom)
-            if not site:
+            conn = get_db()
+            try:
+                name, row = find_site(conn, dom)
+            finally:
+                conn.close()
+            if not row:
                 return self.reply(True, "NXDOMAIN", cors=True, exists=False, domain=dom)
-            dns = site.get("dns", {})
+            dns = json.loads(row["dns_json"] or "{}")
             ext_mode = bool(dns.get("aaaa") and dns.get("port"))
             info = {
                 "exists": True,
                 "domain": name,
-                "parent": site.get("parent", ""),
+                "parent": row["parent"] or "",
                 "tld": name.rsplit(".", 1)[-1],
                 "cname": dns.get("cname", ""),
                 "site_url": f"/site/{quote(name)}/"
@@ -686,26 +825,36 @@ class Handler(BaseHTTPRequestHandler):
             if ext_mode:
                 info["aaaa"] = dns.get("aaaa", "")
                 info["port"] = int(dns.get("port", 0))
+                info["pub_key"] = dns.get("pub_key", "")
             return self.reply(True, "NOERROR", cors=True, **info)
 
         if path == "/api/v1/search":
             q = qs.get("q", [""])[0].strip().lower()
-            db = load_db()
+            conn = get_db()
+            try:
+                rows = conn.execute("SELECT domain, parent, dns_json FROM domains").fetchall()
+            finally:
+                conn.close()
             results = []
-            for name, s in db["domains"].items():
-                cname = s.get("dns", {}).get("cname", "")
+            for r in rows:
+                name = r["domain"]
+                cname = json.loads(r["dns_json"] or "{}").get("cname", "")
                 if not q or (name.endswith(q) if q.startswith(".") else (q in name or q in cname)):
                     results.append({
                         "domain": name,
-                        "parent": s.get("parent", ""),
+                        "parent": r["parent"] or "",
                         "tld": name.rsplit(".", 1)[-1],
                         "site_url": f"/site/{quote(name)}/"
                     })
             return self.reply(True, "OK", cors=True, query=q, count=len(results), results=results)
 
         if path == "/api/v1/tlds":
-            db = load_db()
-            tlds = sorted({name.rsplit(".", 1)[-1] for name in db["domains"]})
+            conn = get_db()
+            try:
+                rows = conn.execute("SELECT domain FROM domains").fetchall()
+            finally:
+                conn.close()
+            tlds = sorted({r["domain"].rsplit(".", 1)[-1] for r in rows})
             return self.reply(True, "OK", cors=True, count=len(tlds), tlds=tlds)
 
         if not path.startswith("/site/"):
@@ -720,11 +869,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.end_headers()
 
         sub = clean_subpath(raw_sub)
-        name, site = find_site(load_db(), host)
-        if not site:
+        conn = get_db()
+        try:
+            name, row = find_site(conn, host)
+        finally:
+            conn.close()
+        if not row:
             return self.error("nx", host, 404)
 
-        dns = site.get("dns", {})
+        dns = json.loads(row["dns_json"] or "{}")
         if dns.get("aaaa") and dns.get("port"):
             try:
                 ext = fetch_node(dns, name, "/" + sub)
@@ -739,16 +892,17 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 return self.error("bad", host, 502)
             if mime.startswith("text/html"):
-                body = inject_html_runtime(body, name)
+                body = inject_html_runtime(body, self.base_origin(), name)
             return self.send(body, mime, site=True)
 
-        entry = site.get("files", {}).get(sub)
+        files = json.loads(row["files_json"] or "{}")
+        entry = files.get(sub)
         if not entry:
             return self.error("404", host, 404)
         body = base64.b64decode(entry["b64"])
         mime = guess_mime(sub)
         if mime.startswith("text/html"):
-            body = inject_html_runtime(body, name)
+            body = inject_html_runtime(body, self.base_origin(), name)
         self.send(body, mime, site=True)
 
     def do_POST(self):
@@ -760,38 +914,56 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(False, "Invalid content type.")
             data = json.loads(self.rfile.read(size))
             with LOCK:
-                self.api(urlparse(self.path).path, data)
+                conn = get_db()
+                try:
+                    self.api(conn, urlparse(self.path).path, data)
+                finally:
+                    conn.close()
         except (ValueError, KeyError, TypeError, AttributeError) as e:
             self.reply(False, str(e) or "Invalid request payload.")
 
-    def api(self, path, p):
-        db = load_db()
+    def api(self, conn, path, p):
+        if path == "/api/keygen":
+            priv, pub = generate_keypair()
+            return self.reply(True, "Generated.", priv_key=priv, pub_key=pub)
 
         if path == "/api/search":
             q = p.get("q", "").strip().lower()
-            tlds = sorted({name.rsplit(".", 1)[-1] for name in db["domains"]})
+            rows = conn.execute("SELECT domain, github, dns_json FROM domains").fetchall()
+            tlds = sorted({r["domain"].rsplit(".", 1)[-1] for r in rows})
             results = []
-            for name, s in db["domains"].items():
-                cname = s.get("dns", {}).get("cname", "")
+            for r in rows:
+                name = r["domain"]
+                cname = json.loads(r["dns_json"] or "{}").get("cname", "")
                 if not q or (name.endswith(q) if q.startswith(".") else (q in name or q in cname)):
-                    results.append({"domain": name, "github": s.get("github", ""), "cname": cname})
+                    results.append({"domain": name, "github": r["github"] or "", "cname": cname})
             return self.reply(True, results=results, tlds=tlds)
 
         if path == "/api/domains":
-            items = []
-            for name, s in db["domains"].items():
-                if s.get("parent"):
-                    continue
-                sub_count = sum(1 for v in db["domains"].values() if v.get("parent") == name)
-                items.append({
-                    "domain": name,
-                    "sub_count": sub_count,
-                    "github": s.get("github", "")
-                })
+            rows = conn.execute("SELECT domain, parent, github FROM domains").fetchall()
+            sub_counts = {}
+            for r in rows:
+                if r["parent"]:
+                    sub_counts[r["parent"]] = sub_counts.get(r["parent"], 0) + 1
+            items = [
+                {"domain": r["domain"], "sub_count": sub_counts.get(r["domain"], 0), "github": r["github"] or ""}
+                for r in rows if not r["parent"]
+            ]
             return self.reply(True, domains=items)
 
         if path == "/api/backup":
-            return self.reply(True, f"Backup ready for {len(db['domains'])} domains.", data=db)
+            rows = conn.execute("SELECT * FROM domains").fetchall()
+            out = {"domains": {}}
+            for r in rows:
+                out["domains"][r["domain"]] = {
+                    "parent": r["parent"] or "",
+                    "salt": r["salt"] or "",
+                    "pin_hash": r["pin_hash"] or "",
+                    "github": r["github"] or "",
+                    "dns": json.loads(r["dns_json"] or "{}"),
+                    "files": json.loads(r["files_json"] or "{}")
+                }
+            return self.reply(True, f"Backup ready for {len(rows)} domains.", data=out)
 
         if path == "/api/restore":
             new = p.get("data")
@@ -802,7 +974,21 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(False, f"Invalid domain record: {name}")
                 for f in s.get("files", {}).values():
                     base64.b64decode(f["b64"], validate=True)
-            save_db(new)
+            conn.execute("DELETE FROM domains")
+            for name, s in new["domains"].items():
+                conn.execute(
+                    "INSERT INTO domains(domain, parent, salt, pin_hash, github, dns_json, files_json) VALUES(?,?,?,?,?,?,?)",
+                    (
+                        name,
+                        s.get("parent", ""),
+                        s.get("salt", ""),
+                        s.get("pin_hash", ""),
+                        s.get("github", ""),
+                        json.dumps(s.get("dns", {})),
+                        json.dumps(s.get("files", {}))
+                    )
+                )
+            conn.commit()
             return self.reply(True, f"Restored {len(new['domains'])} domains.")
 
         if path == "/api/register":
@@ -810,107 +996,108 @@ class Handler(BaseHTTPRequestHandler):
             pin = p.get("pin", "")
             if not DOMAIN_RE.match(domain) or len(pin) < 4:
                 return self.reply(False, "Enter a valid domain (example.extension) and a PIN of at least 4 characters.")
-            if domain in db["domains"]:
+            if fetch_row(conn, domain):
                 return self.reply(False, "Already registered.")
-            parent_name, _ = find_parent_in_db(db, domain)
+            parent_name, _ = find_parent_in_db(conn, domain)
             if parent_name:
                 return self.reply(False, f"Subdomain of {parent_name}. Create it from the Manage panel.")
             salt = os.urandom(16).hex()
-            db["domains"][domain] = {
-                "salt": salt,
-                "pin_hash": hash_pin(pin, salt),
-                "dns": {},
-                "files": {}
-            }
-            save_db(db)
+            conn.execute(
+                "INSERT INTO domains(domain, parent, salt, pin_hash, github, dns_json, files_json) VALUES(?,?,?,?,?,?,?)",
+                (domain, "", salt, hash_pin(pin, salt), "", "{}", "{}")
+            )
+            conn.commit()
             return self.reply(True, f"{domain} registered successfully.")
 
         if path == "/api/manage_info":
             domain = p.get("domain", "").strip().lower()
             pin = p.get("pin", "")
-            site = db["domains"].get(domain)
-            _, owner_site = get_owner_site(db, domain)
-            if not site or not owner_site:
+            row = fetch_row(conn, domain)
+            _, owner_row = get_owner_row(conn, domain)
+            if not row or not owner_row:
                 return self.reply(False, "Domain not found.")
-            if not pin_ok(owner_site, pin):
+            if not pin_ok(owner_row, pin):
                 return self.reply(False, "Invalid Owner PIN.")
             subs = [
-                {"domain": k, "github": v.get("github", "")}
-                for k, v in db["domains"].items()
-                if v.get("parent") == domain
+                {"domain": r["domain"], "github": r["github"] or ""}
+                for r in conn.execute("SELECT domain, github FROM domains WHERE parent = ?", (domain,)).fetchall()
             ]
-            return self.reply(True, "Verified.", dns=site.get("dns", {}), github=site.get("github", ""), subdomains=subs)
+            return self.reply(True, "Verified.", dns=json.loads(row["dns_json"] or "{}"), github=row["github"] or "", subdomains=subs)
 
         if path == "/api/subdomain_create":
             parent = p.get("parent", "").strip().lower()
             prefix = p.get("prefix", "").strip().lower()
             pin = p.get("pin", "")
-            root_name, owner_site = get_owner_site(db, parent)
-            if not owner_site:
+            root_name, owner_row = get_owner_row(conn, parent)
+            if not owner_row:
                 return self.reply(False, "Parent domain not found.")
-            if not pin_ok(owner_site, pin):
+            if not pin_ok(owner_row, pin):
                 return self.reply(False, "Invalid Owner PIN.")
             if not SUB_LABEL_RE.match(prefix):
                 return self.reply(False, "Enter a valid subdomain label (e.g., blog or app).")
             sub_domain = f"{prefix}.{parent}"
             if not DOMAIN_RE.match(sub_domain):
                 return self.reply(False, "Invalid subdomain format.")
-            if sub_domain in db["domains"]:
+            if fetch_row(conn, sub_domain):
                 return self.reply(False, "Already registered.")
-            db["domains"][sub_domain] = {
-                "parent": root_name,
-                "dns": {},
-                "files": {}
-            }
-            save_db(db)
+            conn.execute(
+                "INSERT INTO domains(domain, parent, salt, pin_hash, github, dns_json, files_json) VALUES(?,?,?,?,?,?,?)",
+                (sub_domain, root_name, "", "", "", "{}", "{}")
+            )
+            conn.commit()
             return self.reply(True, f"{sub_domain} created.")
 
         if path == "/api/records_update":
             domain = p.get("domain", "").strip().lower()
             pin = p.get("pin", "")
-            site = db["domains"].get(domain)
-            _, owner_site = get_owner_site(db, domain)
-            if not site or not owner_site:
+            row = fetch_row(conn, domain)
+            _, owner_row = get_owner_row(conn, domain)
+            if not row or not owner_row:
                 return self.reply(False, "Domain not found.")
-            if not pin_ok(owner_site, pin):
+            if not pin_ok(owner_row, pin):
                 return self.reply(False, "Invalid Owner PIN.")
             d = p.get("dns", {})
             cname = d.get("cname", "").strip().lower()
-            if cname and not (DOMAIN_RE.match(cname) and cname.endswith("." + domain) and cname not in db["domains"]):
+            if cname and not (DOMAIN_RE.match(cname) and cname.endswith("." + domain) and not fetch_row(conn, cname)):
                 return self.reply(False, f"CNAME must end with .{domain} and not be registered.")
             aaaa = d.get("aaaa", "").strip()
             port_raw = str(d.get("port", "")).strip()
-            enc_key = d.get("enc_key", "").strip()
+            pub_key = d.get("pub_key", "").strip().lower()
             dns = {}
             if cname:
                 dns["cname"] = cname
-            if aaaa or port_raw or enc_key:
-                if not (aaaa and port_raw and enc_key):
-                    return self.reply(False, "Provide IPv6 address, Port, and Encryption Key together, or clear all fields.")
+            if aaaa or port_raw or pub_key:
+                if not (aaaa and port_raw and pub_key):
+                    return self.reply(False, "Provide IPv6 address, Port, and Public Key together, or clear all fields.")
                 ip = ipaddress.IPv6Address(aaaa)
                 if not ip.is_global or ip.ipv4_mapped:
                     return self.reply(False, "Enter a valid global IPv6 address.")
                 port_num = int(port_raw)
                 if not 0 < port_num < 65536:
                     return self.reply(False, "Port must be between 1 and 65535.")
-                dns.update(aaaa=str(ip), port=port_num, enc_key=enc_key)
-            site["dns"] = dns
-            save_db(db)
+                pub_int = int(pub_key, 16)
+                if not (2 <= pub_int <= DH_P - 2) or pow(pub_int, DH_Q, DH_P) != 1:
+                    return self.reply(False, "Invalid node Public Key.")
+                dns.update(aaaa=str(ip), port=port_num, pub_key=pub_key)
+            conn.execute("UPDATE domains SET dns_json = ? WHERE domain = ?", (json.dumps(dns), domain))
+            conn.commit()
             return self.reply(True, f"DNS records updated for {domain}.")
 
         if path == "/api/github_import":
             domain = p.get("domain", "").strip().lower()
             pin = p.get("pin", "")
-            site = db["domains"].get(domain)
-            _, owner_site = get_owner_site(db, domain)
-            if not site or not owner_site:
+            row = fetch_row(conn, domain)
+            _, owner_row = get_owner_row(conn, domain)
+            if not row or not owner_row:
                 return self.reply(False, "Domain or subdomain is not registered.")
-            if not pin_ok(owner_site, pin):
+            if not pin_ok(owner_row, pin):
                 return self.reply(False, "Invalid Owner PIN.")
             files, ref = import_github_files(p.get("repo", ""), p.get("branch", ""))
-            site["files"] = files
-            site["github"] = ref
-            save_db(db)
+            conn.execute(
+                "UPDATE domains SET files_json = ?, github = ? WHERE domain = ?",
+                (json.dumps(files), ref, domain)
+            )
+            conn.commit()
             return self.reply(True, f"Deployed {len(files)} files from {ref} to {domain}.")
 
         self.reply(False, "Unknown request.")
@@ -920,5 +1107,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    init_db()
     print(f"Running on port {PORT}")
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
