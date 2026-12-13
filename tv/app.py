@@ -29,7 +29,8 @@ HEADERS = {
     "Accept": "*/*",
 }
 
-SITEMAP_CACHE = {"urls": [], "failed": 0, "expires": 0}
+SITEMAP_CACHE = {"urls": [], "titles": {}, "failed": 0, "expires": 0}
+TITLE_CACHE = {}
 PER_PAGE = 60
 
 ROOMS = {}
@@ -86,12 +87,19 @@ def fetch_sitemap(sitemap_url):
             content = gzip.decompress(content)
         root = ET.fromstring(content.strip())
         is_index = root.tag.split("}")[-1] == "sitemapindex"
-        locs = []
+        items = []
         for entry in root:
-            for child in entry:
-                if child.tag.split("}")[-1] == "loc" and child.text:
-                    locs.append(child.text.strip())
-        return is_index, locs, True
+            loc = ""
+            title = ""
+            for elem in entry.iter():
+                tag = elem.tag.split("}")[-1]
+                if tag == "loc" and elem.text and not loc:
+                    loc = elem.text.strip()
+                elif tag == "title" and elem.text and not title:
+                    title = clean_text(elem.text)
+            if loc:
+                items.append((loc, title))
+        return is_index, items, True
     except Exception as e:
         print(f"Sitemap error ({sitemap_url}): {e}")
         return False, [], False
@@ -102,6 +110,7 @@ def parse_sitemap(sitemap_url):
         return SITEMAP_CACHE["urls"]
 
     urls = {}
+    titles = {}
     seen = {sitemap_url}
     pending = [sitemap_url]
     failed = 0
@@ -109,17 +118,21 @@ def parse_sitemap(sitemap_url):
     with ThreadPoolExecutor(max_workers=8) as pool:
         while pending:
             batch, pending = pending, []
-            for is_index, locs, ok in pool.map(fetch_sitemap, batch):
+            for is_index, items, ok in pool.map(fetch_sitemap, batch):
                 failed += not ok
-                for loc in locs:
+                for loc, title in items:
                     if not is_index:
                         urls[loc] = None
+                        if title:
+                            titles[loc] = title
                     elif loc not in seen:
                         seen.add(loc)
                         pending.append(loc)
 
+    TITLE_CACHE.update(titles)
     SITEMAP_CACHE.update(
         urls=[u for u in urls if not JUNK_URL.search(u)],
+        titles=titles,
         failed=failed,
         expires=time.time() + (60 if failed else 3600),
     )
@@ -140,18 +153,21 @@ def slug_name(url):
 
 
 def page_card(url):
-    name = ""
-    try:
-        resp = safe_get(requests, url, headers=HEADERS, timeout=8, stream=True)
+    name = TITLE_CACHE.get(url, "")
+    if not name:
         try:
-            if "text/html" in resp.headers.get("Content-Type", "").lower():
-                soup = BeautifulSoup(resp.text, "html.parser")
-                if resp.ok and soup.title and soup.title.string:
-                    name = clean_text(soup.title.string)
-        finally:
-            resp.close()
-    except (requests.RequestException, ValueError) as e:
-        print(f"Page error ({url}): {e}")
+            resp = safe_get(requests, url, headers=HEADERS, timeout=8, stream=True)
+            try:
+                if "text/html" in resp.headers.get("Content-Type", "").lower():
+                    soup = BeautifulSoup(resp.text, "html.parser")
+                    if resp.ok and soup.title and soup.title.string:
+                        name = clean_text(soup.title.string)
+                        if name:
+                            TITLE_CACHE[url] = name
+            finally:
+                resp.close()
+        except (requests.RequestException, ValueError) as e:
+            print(f"Page error ({url}): {e}")
     return {"url": url, "name": name or slug_name(url)}
 
 
@@ -261,6 +277,10 @@ def resolve_page_or_media(target_url):
         else ""
     ) or final_url
 
+    if title and title != final_url:
+        TITLE_CACHE[target_url] = title
+        TITLE_CACHE[final_url] = title
+
     thumbnail = None
     og_img = soup.find("meta", property="og:image")
     if og_img and og_img.get("content"):
@@ -286,6 +306,8 @@ def resolve_page_or_media(target_url):
             if raw and not text:
                 continue
             seen.add(u)
+            if text and text != u:
+                TITLE_CACHE[u] = text
             other_links.append({"href": u, "text": text or u})
 
     direct_stream = None
@@ -676,8 +698,8 @@ UI_TEMPLATE = """
                 <h2>Results ({{ total }})</h2>
                 <p class="muted" style="margin-bottom:12px">Searched {{ indexed }} URLs{% if failed %}. {{ failed }} sitemap files could not be loaded, check the terminal{% endif %}.</p>
                 <div class="grid">
-                    {% for u in results %}
-                        <a class="card" href="/watch?url={{ u | urlencode }}" title="{{ u }}"><svg><use href="#play"/></svg><span>{{ u.rstrip('/').split('/')[-1].replace('-', ' ').replace('_', ' ') }}</span></a>
+                    {% for item in results %}
+                        <a class="card" href="/watch?url={{ item.url | urlencode }}" title="{{ item.title }}"><svg><use href="#play"/></svg><span>{{ item.title }}</span></a>
                     {% else %}
                         <p class="muted">No results. Try a different keyword.</p>
                     {% endfor %}
@@ -1525,9 +1547,13 @@ def render_results(results, indexed, failed, nav, query=""):
     pages = max(1, (total + PER_PAGE - 1) // PER_PAGE)
     page = min(max(request.args.get("page", 1, type=int), 1), pages)
     start = (page - 1) * PER_PAGE
+    items = [
+        {"url": u, "title": TITLE_CACHE.get(u) or slug_name(u)}
+        for u in results[start : start + PER_PAGE]
+    ]
     return render_page(
         query=query,
-        results=results[start : start + PER_PAGE],
+        results=items,
         total=total,
         page=page,
         pages=pages,
@@ -1535,6 +1561,12 @@ def render_results(results, indexed, failed, nav, query=""):
         failed=failed,
         nav=nav,
     )
+
+
+def match_url(url, tokens):
+    cached_title = TITLE_CACHE.get(url, "")
+    haystack = re.sub(r"[-_/+]+", " ", f"{unquote(url)} {cached_title}".lower())
+    return all(tok in haystack for tok in tokens)
 
 
 @app.route("/")
@@ -1549,7 +1581,8 @@ def index():
         return watch(direct_url=urljoin(BASE_URL, query))
 
     urls = parse_sitemap(SITEMAP_URL)
-    results = [u for u in urls if query.lower() in unquote(u).lower()]
+    tokens = [t for t in re.split(r"[\s\-_/+]+", query.lower()) if t]
+    results = [u for u in urls if match_url(u, tokens)]
     return render_results(
         results,
         len(urls),
