@@ -9,6 +9,7 @@ from flask import Flask, render_template_string, request
 
 app = Flask(__name__)
 
+# Set your sitemap URL here
 SITEMAP_URL = "https://filmyzilla97.com/sitemap.xml"
 BASE_URL = f"{urlparse(SITEMAP_URL).scheme}://{urlparse(SITEMAP_URL).netloc}"
 
@@ -22,6 +23,43 @@ HEADERS = {
 }
 
 SITEMAP_CACHE = []
+
+BLOCKED_KEYWORDS = (
+    "filmyzilla",
+    "dmca complaint",
+    "instant removal",
+    "email\xa0protected",
+    "email protected",
+    "cdn-cgi/l/email-protection",
+    "mailto:",
+)
+
+
+def clean_text(text):
+    if not text:
+        return ""
+    cleaned = re.sub(r"filmyzilla\.com", "", text, flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r"dmca\s*complaint\s*(?:\(instant\s*removal\))?",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"\[email[\s\xa0]*protected\]", "", cleaned, flags=re.IGNORECASE
+    )
+    cleaned = re.sub(r"[\w.+-]+@[\w-]+\.[\w.-]+", "", cleaned)
+    cleaned = re.sub(r"\s*[-|–—:]+\s*$", "", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def is_blocked(text, href=""):
+    combined = f"{text} {href}".lower()
+    if any(kw in combined for kw in BLOCKED_KEYWORDS):
+        return True
+    if re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", combined):
+        return True
+    return False
 
 
 def collect_sitemap_urls(sitemap_url, limit, depth=0):
@@ -46,7 +84,9 @@ def collect_sitemap_urls(sitemap_url, limit, depth=0):
         else:
             for loc in root.findall(".//url/loc"):
                 if loc.text:
-                    urls.append(loc.text.strip())
+                    u = loc.text.strip()
+                    if not is_blocked(u):
+                        urls.append(u)
                 if len(urls) >= limit:
                     break
     except Exception as e:
@@ -64,6 +104,7 @@ def parse_sitemap(sitemap_url, limit=500):
     return SITEMAP_CACHE
 
 
+# Extract hidden /verified/ server paths from scripts and tag attributes
 def extract_verified_links(html, base_url):
     verified_links = set()
     patterns = [
@@ -127,13 +168,14 @@ def resolve_page_or_media(target_url):
             is_audio = "audio/" in content_type or path.endswith(
                 (".mp3", ".m4a")
             )
+            raw_title = (
+                unquote(os.path.basename(urlparse(final_url).path))
+                or "Resolved Media"
+            )
             return {
                 "media_kind": "audio" if is_audio else "video",
                 "stream_url": final_url,
-                "title": (
-                    unquote(os.path.basename(urlparse(final_url).path))
-                    or "Resolved Media"
-                ),
+                "title": clean_text(raw_title) or "Resolved Media",
                 "thumbnail": None,
                 "verified_servers": [],
                 "other_links": [],
@@ -149,11 +191,12 @@ def resolve_page_or_media(target_url):
     for tag in soup(["style", "script", "link"]):
         tag.decompose()
 
-    title = (
+    raw_title = (
         soup.title.string.strip()
         if (soup.title and soup.title.string)
         else final_url
     )
+    title = clean_text(raw_title) or "Media Page"
 
     thumbnail = None
     og_img = soup.find("meta", property="og:image")
@@ -168,16 +211,21 @@ def resolve_page_or_media(target_url):
     other_links = []
     seen = set()
     for a in soup.find_all("a", href=True):
-        u = urljoin(final_url, a["href"]).split("#")[0]
+        raw_href = a["href"].strip()
+        raw_text = a.get_text(" ", strip=True)
+        if is_blocked(raw_text, raw_href):
+            continue
+
+        u = urljoin(final_url, raw_href).split("#")[0]
         if (
             urlparse(u).netloc == base_domain
             and u not in seen
             and u not in verified_servers
+            and not is_blocked(u)
         ):
             seen.add(u)
-            other_links.append(
-                {"href": u, "text": a.get_text(" ", strip=True) or u}
-            )
+            label = clean_text(raw_text) or u
+            other_links.append({"href": u, "text": label})
 
     direct_stream = None
     media_kind = "video"
@@ -307,9 +355,9 @@ UI_TEMPLATE = """
                 {% if data.stream_url %}
                     <div class="player">
                         {% if data.media_kind == 'audio' %}
-                            <div class="audio"><audio controls autoplay src="{{ data.stream_url }}"></audio></div>
+                            <div class="audio"><audio controls autoplay referrerpolicy="no-referrer" src="{{ data.stream_url }}"></audio></div>
                         {% else %}
-                            <video controls autoplay playsinline preload="metadata" poster="{{ data.thumbnail or '' }}" src="{{ data.stream_url }}"></video>
+                            <video controls autoplay playsinline preload="metadata" referrerpolicy="no-referrer" poster="{{ data.thumbnail or '' }}" src="{{ data.stream_url }}"></video>
                         {% endif %}
                     </div>
                     <h1>{{ data.title }}</h1>
