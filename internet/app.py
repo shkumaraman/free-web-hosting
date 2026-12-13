@@ -7,6 +7,10 @@ PORT = int(os.environ.get("PORT", 10000))
 DB_FILE = "registry.db"
 LOCK = threading.RLock()
 MAX_BODY = 16 * 1024 * 1024
+MAX_RESTORE_BODY = int(os.environ.get("MAX_RESTORE_BODY", 128 * 1024 * 1024))
+MAX_FILE_BYTES = 4 * 1024 * 1024
+MAX_SITE_BYTES = 12 * 1024 * 1024
+MAX_SITE_FILES = 1000
 DOMAIN_RE = re.compile(r"^(?=.{3,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{1,63}$")
 SUB_LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 
@@ -147,14 +151,16 @@ def clean_subpath(raw_sub):
     return norm
 
 
-def isolated_runtime_shim(base_origin, domain):
-    base_url = f"{base_origin}/site/{quote(domain)}/"
+def isolated_runtime_shim(host):
     return (
-        f'<base href="{html.escape(base_url, quote=True)}">'
         '<script>(function(){'
-        'let cache={ls:{},ss:{},ck:{}};'
-        'function sync(){try{window.parent.postMessage({__bharat_storage:1,state:cache},"*")}catch(e){}}'
-        'window.addEventListener("message",function(ev){if(ev.data&&ev.data.__bharat_init){cache=ev.data.state||{ls:{},ss:{},ck:{}}}});'
+        'let cache={ls:{},ss:{},ck:{}},ready=false;'
+        f'const host={json.dumps(host)};'
+        'try{const d=JSON.parse(window.name);if(d&&d.h===host){Object.assign(cache,d.s);ready=true}}catch(e){}'
+        'window.name="";'
+        'if(!ready&&window.parent!==window){const p=location.pathname.split("/").slice(3).join("/");'
+        'window.parent.postMessage({__bharat_nav:1,host,path:p+location.search+location.hash},"*")}'
+        'function sync(){if(ready)try{window.parent.postMessage({__bharat_storage:1,host,state:cache},"*")}catch(e){}}'
         'function mk(bucket){return{'
         'get length(){return Object.keys(cache[bucket]).length},'
         'key(n){return Object.keys(cache[bucket])[n]??null},'
@@ -182,9 +188,9 @@ def isolated_runtime_shim(base_origin, domain):
     )
 
 
-def inject_html_runtime(raw_bytes, base_origin, domain):
+def inject_html_runtime(raw_bytes, host):
     text = raw_bytes.decode("utf-8", errors="replace")
-    shim = isolated_runtime_shim(base_origin, domain)
+    shim = isolated_runtime_shim(host)
     if "<head>" in text:
         text = text.replace("<head>", "<head>" + shim, 1)
     elif "<html" in text:
@@ -325,6 +331,7 @@ def import_github_files(repo_input, branch_input):
         raise ValueError("GitHub repository or branch not found.")
 
     files = {}
+    total = 0
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
         names = zf.namelist()
         if not names:
@@ -337,9 +344,17 @@ def import_github_files(repo_input, branch_input):
             rel = info.filename[len(full_prefix):]
             if not rel or rel.startswith(".") or "/." in rel:
                 continue
-            if info.file_size > 4 * 1024 * 1024:
+            if info.file_size > MAX_FILE_BYTES:
                 continue
-            data = zf.read(info.filename)
+            if len(files) >= MAX_SITE_FILES:
+                raise ValueError(f"Repository has more than {MAX_SITE_FILES} files.")
+            with zf.open(info) as fh:
+                data = fh.read(MAX_FILE_BYTES + 1)
+            if len(data) > MAX_FILE_BYTES:
+                continue
+            total += len(data)
+            if total > MAX_SITE_BYTES:
+                raise ValueError(f"Extracted site exceeds {MAX_SITE_BYTES // (1024 * 1024)} MB limit.")
             files[rel] = {"b64": base64.b64encode(data).decode("ascii")}
     if not files:
         raise ValueError("No valid web files found in repository.")
@@ -526,6 +541,7 @@ const val = id => $(id).value.trim();
 const esc = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
 let managedRoot = '';
 let activeHost = '';
+let activeFrame = null;
 
 function say(id, text, ok) {
   const el = $(id);
@@ -564,10 +580,20 @@ function storageKeyFor(host) {
 }
 
 window.addEventListener('message', ev => {
-  if (!activeHost || !ev.data || !ev.data.__bharat_storage) return;
-  try {
-    localStorage.setItem(storageKeyFor(activeHost), JSON.stringify(ev.data.state || {}));
-  } catch (e) {}
+  const m = ev.data;
+  if (!activeFrame || ev.source !== activeFrame.contentWindow || !m) return;
+  if (!m.__bharat_storage && !m.__bharat_nav) return;
+  const host = String(m.host || '').toLowerCase();
+  if (m.__bharat_storage && host === activeHost) {
+    try {
+      localStorage.setItem(storageKeyFor(activeHost), JSON.stringify(m.state || {}));
+    } catch (e) {}
+    return;
+  }
+  if (!/^([a-z0-9-]+\.)+[a-z0-9-]+$/.test(host)) return;
+  const path = m.__bharat_nav ? String(m.path || '') : '';
+  history.replaceState(null, '', '#' + encodeURIComponent(host + '/' + path));
+  render();
 });
 
 async function render() {
@@ -577,22 +603,19 @@ async function render() {
   const view = $('view');
   view.innerHTML = '';
   activeHost = '';
+  activeFrame = null;
   const [host, ...rest] = q.replace(/^https?:\/\//i, '').split('/');
   if (q && /^([a-z0-9-]+\.)+[a-z0-9-]+$/i.test(host)) {
     activeHost = host.toLowerCase();
     const f = document.createElement('iframe');
     f.sandbox = 'allow-scripts allow-forms allow-modals';
+    let state = {};
+    try {
+      state = JSON.parse(localStorage.getItem(storageKeyFor(activeHost)) || '{}');
+    } catch (e) {}
+    f.name = JSON.stringify({h: activeHost, s: state});
     f.src = '/site/' + activeHost + '/' + rest.join('/');
-    f.onload = () => {
-      let state = {ls: {}, ss: {}, ck: {}};
-      try {
-        const saved = localStorage.getItem(storageKeyFor(activeHost));
-        if (saved) state = JSON.parse(saved);
-      } catch (e) {}
-      try {
-        f.contentWindow.postMessage({__bharat_init: 1, state}, '*');
-      } catch (e) {}
-    };
+    activeFrame = f;
     view.append(f);
     return;
   }
@@ -683,11 +706,7 @@ async function unlockManage() {
 }
 
 function renderManageData(d) {
-  const dns = d.dns || {};
-  $('cname').value = dns.cname || '';
-  $('aaaa').value = dns.aaaa || '';
-  $('port').value = dns.port || '';
-  $('pub_key').value = dns.pub_key || '';
+  fillRecords(managedRoot, d.dns);
   const subs = d.subdomains || [];
   $('sub-list').innerHTML = subs.length === 0
     ? '<p class="dom-meta">No subdomains created yet.</p>'
@@ -716,18 +735,20 @@ async function createSubdomain() {
   }
 }
 
-async function loadTargetRecords(targetDom) {
-  $('rec-target').value = targetDom;
+function fillRecords(target, dns = {}) {
+  $('rec-target').value = target;
+  $('cname').value = dns.cname || '';
+  $('aaaa').value = dns.aaaa || '';
+  $('port').value = dns.port || '';
+  $('pub_key').value = dns.pub_key || '';
+  $('priv_key').value = '';
   $('priv-box').hidden = true;
+}
+
+async function loadTargetRecords(targetDom) {
   const d = await api('manage_info', {domain: targetDom, pin: val('m-pin')});
   say('status-m', d.ok ? 'Loaded DNS records for ' + targetDom + '.' : d.message, d.ok);
-  if (d.ok) {
-    const dns = d.dns || {};
-    $('cname').value = dns.cname || '';
-    $('aaaa').value = dns.aaaa || '';
-    $('port').value = dns.port || '';
-    $('pub_key').value = dns.pub_key || '';
-  }
+  if (d.ok) fillRecords(targetDom, d.dns);
 }
 
 async function genKeys() {
@@ -786,7 +807,7 @@ async function backup() {
   say('status3', d.message, d.ok);
   if (!d.ok) return;
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([JSON.stringify(d.data, null, 2)], {type: 'application/json'}));
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(d.data)], {type: 'application/json'}));
   a.download = 'registered_domains.json';
   a.click();
 }
@@ -794,16 +815,21 @@ async function backup() {
 async function restore() {
   const f = $('restore-file').files[0];
   if (!f) return say('status3', 'Please select a JSON file first.', false);
+  say('status3', 'Restoring...', true);
   try {
-    const parsed = JSON.parse(await f.text());
-    const d = await api('restore', {data: parsed});
+    const r = await fetch('/api/restore', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: new Blob(['{"data":', f, '}'])
+    });
+    const d = await r.json();
     say('status3', d.message, d.ok);
     if (d.ok) {
       refreshDomains();
       render();
     }
   } catch (e) {
-    say('status3', 'Invalid JSON file.', false);
+    say('status3', 'Restore failed. The file may be too large.', false);
   }
 }
 
@@ -813,11 +839,6 @@ render();
 
 class Handler(BaseHTTPRequestHandler):
     timeout = 20
-
-    def base_origin(self):
-        proto = self.headers.get("X-Forwarded-Proto", "http").split(",")[0].strip()
-        host = self.headers.get("Host", f"localhost:{PORT}")
-        return f"{proto}://{host}"
 
     def send(self, body, mime, status=200, site=False, cors=False, head_only=False):
         self.send_response(status)
@@ -980,17 +1001,22 @@ class Handler(BaseHTTPRequestHandler):
                     return self.error("bad", host, head_only=head_only)
 
                 if mime.startswith("text/html"):
-                    body = inject_html_runtime(body, self.base_origin(), name)
+                    body = inject_html_runtime(body, host)
                 return self.send(body, mime, site=True, head_only=head_only)
 
             files = json.loads(row["files_json"] or "{}")
             entry = files.get(sub)
+            if not entry and f"{sub}/index.html" in files:
+                self.send_response(301)
+                self.send_header("Location", f"/site/{quote(host)}/{quote(sub)}/" + (f"?{parsed.query}" if parsed.query else ""))
+                self.send_header("Content-Length", "0")
+                return self.end_headers()
             if not entry:
                 return self.error("404", host, head_only=head_only)
             body = base64.b64decode(entry["b64"])
             mime = guess_mime(sub)
             if mime.startswith("text/html"):
-                body = inject_html_runtime(body, self.base_origin(), name)
+                body = inject_html_runtime(body, host)
             self.send(body, mime, site=True, head_only=head_only)
         except Exception:
             self.error("500", self.headers.get("Host", "localhost"), head_only=head_only)
@@ -1001,8 +1027,9 @@ class Handler(BaseHTTPRequestHandler):
             if not path.startswith("/api/"):
                 return self.error("405", self.headers.get("Host", "localhost"))
             size = int(self.headers.get("Content-Length", 0))
-            if size > MAX_BODY:
-                return self.reply(False, "HTTP ERROR 413: Payload exceeds 16 MB limit.", status=413)
+            limit = MAX_RESTORE_BODY if path == "/api/restore" else MAX_BODY
+            if size > limit:
+                return self.reply(False, f"HTTP ERROR 413: Payload exceeds {limit // (1024 * 1024)} MB limit.", status=413)
             if size <= 0:
                 return self.reply(False, "HTTP ERROR 400: Empty request body.", status=400)
             if not self.headers.get("Content-Type", "").startswith("application/json"):
