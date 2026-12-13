@@ -317,7 +317,7 @@ def cleanup_rooms():
         }
         room["members"] = active_members
         if now - room["created_at"] > ROOM_TTL or (
-            not active_members and now - room["last_active"] > 120
+            not active_members and now - room["last_active"] > 600
         ):
             stale.append(rid)
     for rid in stale:
@@ -454,6 +454,10 @@ UI_TEMPLATE = """
         .av-btn.on { background: #0f0f0f; color: #fff; }
         .av-btn.off { background: #fdecea; color: #c5221f; }
         .send-btn { height: 40px; padding: 0 14px; border-radius: 20px; border: 0; background: #0f0f0f; color: #fff; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; flex: none; }
+
+        @supports (-webkit-touch-callout: none) {
+            input { font-size: 16px !important; }
+        }
 
         @media (max-width: 600px) {
             header { gap: 6px; padding: 8px; }
@@ -704,7 +708,7 @@ UI_TEMPLATE = """
                 hlsInstance.destroy();
                 hlsInstance = null;
             }
-            if (src && src.includes(".m3u8") && window.Hls && Hls.isSupported()) {
+            if (src.includes(".m3u8") && !media.canPlayType("application/vnd.apple.mpegurl") && window.Hls && Hls.isSupported()) {
                 hlsInstance = new Hls();
                 hlsInstance.loadSource(src);
                 hlsInstance.attachMedia(media);
@@ -715,6 +719,23 @@ UI_TEMPLATE = """
 
         function getMediaEl() {
             return document.getElementById("mediaEl");
+        }
+
+        function showTapToPlay(err) {
+            if (!err || err.name !== "NotAllowedError" || document.getElementById("tapPlay")) return;
+            const b = document.createElement("button");
+            b.id = "tapPlay";
+            b.type = "button";
+            b.className = "btn primary";
+            b.textContent = "Tap to play";
+            b.style.cssText = "position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);z-index:2";
+            b.onclick = () => {
+                const m = getMediaEl();
+                if (m) m.play().catch(() => {});
+                document.querySelectorAll("#remoteAudios audio").forEach((a) => a.play().catch(() => {}));
+                b.remove();
+            };
+            player.appendChild(b);
         }
 
         (function initMedia() {
@@ -749,7 +770,7 @@ UI_TEMPLATE = """
             pill.textContent = roomState.isHost ? "Hosting" : "Synced";
             player.appendChild(pill);
             player.hidden = false;
-            media.play().catch(() => {});
+            media.play().catch(showTapToPlay);
             bindHostMediaEvents(media);
             const url = document.getElementById("url");
             const download = document.getElementById("download");
@@ -1219,7 +1240,7 @@ UI_TEMPLATE = """
                 try { m.currentTime = targetTime; } catch (e) {}
             }
             if (state.playing && m.paused) {
-                m.play().catch(() => {});
+                m.play().catch(showTapToPlay);
             } else if (!state.playing && !m.paused) {
                 m.pause();
             }
@@ -1382,7 +1403,7 @@ UI_TEMPLATE = """
                 }
                 audio.srcObject = new MediaStream([e.track]);
                 audio.muted = !roomState.speakerOn;
-                audio.play().catch(() => {});
+                audio.play().catch(showTapToPlay);
             };
 
             if (initiator) {
@@ -1464,7 +1485,7 @@ UI_TEMPLATE = """
             });
         }
 
-        window.addEventListener("beforeunload", () => {
+        window.addEventListener("pagehide", () => {
             if (roomState.id) {
                 navigator.sendBeacon(
                     "/api/rooms/" + encodeURIComponent(roomState.id) + "/leave",
