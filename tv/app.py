@@ -1,15 +1,13 @@
 import os
 import re
-import xml.etree.ElementTree as ET
 from urllib.parse import unquote, urljoin, urlparse
-
-import requests
+import xml.etree.ElementTree as ET
 from bs4 import BeautifulSoup
 from flask import Flask, render_template_string, request
+import requests
 
 app = Flask(__name__)
 
-# Set your sitemap URL here
 SITEMAP_URL = "https://filmyzilla97.com/sitemap.xml"
 BASE_URL = f"{urlparse(SITEMAP_URL).scheme}://{urlparse(SITEMAP_URL).netloc}"
 
@@ -24,42 +22,20 @@ HEADERS = {
 
 SITEMAP_CACHE = []
 
-BLOCKED_KEYWORDS = (
-    "filmyzilla",
-    "dmca complaint",
-    "instant removal",
-    "email\xa0protected",
-    "email protected",
-    "cdn-cgi/l/email-protection",
-    "mailto:",
-)
+EXACT_REMOVE_TEXTS = [
+    "FilmyZilla.com",
+    "[email\xa0protected]",
+    "[email protected]",
+    "DMCA Complaint (Instant Removal)",
+]
 
 
 def clean_text(text):
     if not text:
         return ""
-    cleaned = re.sub(r"filmyzilla\.com", "", text, flags=re.IGNORECASE)
-    cleaned = re.sub(
-        r"dmca\s*complaint\s*(?:\(instant\s*removal\))?",
-        "",
-        cleaned,
-        flags=re.IGNORECASE,
-    )
-    cleaned = re.sub(
-        r"\[email[\s\xa0]*protected\]", "", cleaned, flags=re.IGNORECASE
-    )
-    cleaned = re.sub(r"[\w.+-]+@[\w-]+\.[\w.-]+", "", cleaned)
-    cleaned = re.sub(r"\s*[-|–—:]+\s*$", "", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()
-
-
-def is_blocked(text, href=""):
-    combined = f"{text} {href}".lower()
-    if any(kw in combined for kw in BLOCKED_KEYWORDS):
-        return True
-    if re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", combined):
-        return True
-    return False
+    for item in EXACT_REMOVE_TEXTS:
+        text = text.replace(item, "")
+    return " ".join(text.split()).strip()
 
 
 def collect_sitemap_urls(sitemap_url, limit, depth=0):
@@ -84,9 +60,7 @@ def collect_sitemap_urls(sitemap_url, limit, depth=0):
         else:
             for loc in root.findall(".//url/loc"):
                 if loc.text:
-                    u = loc.text.strip()
-                    if not is_blocked(u):
-                        urls.append(u)
+                    urls.append(loc.text.strip())
                 if len(urls) >= limit:
                     break
     except Exception as e:
@@ -104,7 +78,6 @@ def parse_sitemap(sitemap_url, limit=500):
     return SITEMAP_CACHE
 
 
-# Extract hidden /verified/ server paths from scripts and tag attributes
 def extract_verified_links(html, base_url):
     verified_links = set()
     patterns = [
@@ -196,7 +169,7 @@ def resolve_page_or_media(target_url):
         if (soup.title and soup.title.string)
         else final_url
     )
-    title = clean_text(raw_title) or "Media Page"
+    title = clean_text(raw_title) or final_url
 
     thumbnail = None
     og_img = soup.find("meta", property="og:image")
@@ -211,21 +184,18 @@ def resolve_page_or_media(target_url):
     other_links = []
     seen = set()
     for a in soup.find_all("a", href=True):
-        raw_href = a["href"].strip()
-        raw_text = a.get_text(" ", strip=True)
-        if is_blocked(raw_text, raw_href):
-            continue
-
-        u = urljoin(final_url, raw_href).split("#")[0]
+        u = urljoin(final_url, a["href"]).split("#")[0]
         if (
             urlparse(u).netloc == base_domain
             and u not in seen
             and u not in verified_servers
-            and not is_blocked(u)
         ):
+            raw_link_text = a.get_text(" ", strip=True)
+            cleaned_link_text = clean_text(raw_link_text)
+            if raw_link_text and not cleaned_link_text:
+                continue
             seen.add(u)
-            label = clean_text(raw_text) or u
-            other_links.append({"href": u, "text": label})
+            other_links.append({"href": u, "text": cleaned_link_text or u})
 
     direct_stream = None
     media_kind = "video"
@@ -394,7 +364,7 @@ UI_TEMPLATE = """
                 <h2>Results ({{ results|length }})</h2>
                 <div class="grid">
                     {% for u in results %}
-                        <a class="card" href="/watch?url={{ u | urlencode }}" title="{{ u }}"><svg><use href="#play"/></svg><span>{{ u.rstrip('/').split('/')[-1].replace('-', ' ').replace('_', ' ') }}</span></a>
+                        <a class="card" href="/watch?url={{ u | urlencode }}" title="{{ u }}"><svg><use href="#play"/></svg><span>{{ clean_text(u.rstrip('/').split('/')[-1].replace('-', ' ').replace('_', ' ')) }}</span></a>
                     {% else %}
                         <p class="muted">No results. Try a different keyword.</p>
                     {% endfor %}
@@ -430,6 +400,7 @@ def render_page(**context):
         "results": None,
         "data": None,
         "error": None,
+        "clean_text": clean_text,
     }
     values.update(context)
     return render_template_string(UI_TEMPLATE, **values)
