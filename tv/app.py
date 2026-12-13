@@ -505,19 +505,21 @@ UI_TEMPLATE = """
         .kick-btn:hover { background: #fad2cf; }
         .kick-btn svg { width: 16px; height: 16px; }
 
-        .chat-wrap { margin-top: 16px; border: 1px solid #e5e5e5; border-radius: 14px; display: flex; flex-direction: column; height: 320px; background: #fff; overflow: hidden; }
+        .chat-wrap { margin-top: 12px; border: 1px solid #e5e5e5; border-radius: 14px; display: flex; flex-direction: column; height: calc(100dvh - 340px); min-height: 240px; background: #fff; overflow: hidden; }
         .chat-messages { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
         .msg { font-size: 14px; line-height: 1.4; background: #f2f2f2; padding: 8px 12px; border-radius: 12px; align-self: flex-start; max-width: 85%; overflow-wrap: anywhere; }
         .msg.me { background: #0f0f0f; color: #fff; align-self: flex-end; }
         .msg.sys { background: transparent; color: #606060; font-size: 12px; align-self: center; padding: 2px 6px; }
         .msg b { display: block; font-size: 11px; opacity: 0.75; margin-bottom: 2px; }
         .chat-bar { display: flex; align-items: center; gap: 6px; padding: 8px; border-top: 1px solid #e5e5e5; background: #fff; }
-        .chat-bar input { flex: 1; min-width: 0; height: 40px; padding: 0 14px; border: 1px solid #ccc; border-radius: 20px; font: inherit; font-size: 14px; outline: none; }
-        .chat-bar input:focus { border-color: #065fd4; }
+        .chat-input-box { position: relative; flex: 1; min-width: 0; display: flex; align-items: center; }
+        .chat-input-box input { width: 100%; height: 40px; padding: 0 42px 0 14px; border: 1px solid #ccc; border-radius: 20px; font: inherit; font-size: 14px; outline: none; }
+        .chat-input-box input:focus { border-color: #065fd4; }
         .av-btn { width: 40px; height: 40px; flex: none; border-radius: 50%; border: 0; background: #f2f2f2; color: #0f0f0f; display: grid; place-items: center; cursor: pointer; }
         .av-btn.on { background: #0f0f0f; color: #fff; }
         .av-btn.off { background: #fdecea; color: #c5221f; }
-        .send-btn { height: 40px; padding: 0 14px; border-radius: 20px; border: 0; background: #0f0f0f; color: #fff; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; flex: none; }
+        .send-btn { position: absolute; right: 4px; width: 32px; height: 32px; border-radius: 50%; border: 0; background: #0f0f0f; color: #fff; display: grid; place-items: center; cursor: pointer; }
+        .send-btn svg { width: 16px; height: 16px; }
 
         @supports (-webkit-touch-callout: none) {
             input { font-size: 16px !important; }
@@ -526,12 +528,12 @@ UI_TEMPLATE = """
         @media (max-width: 600px) {
             header { gap: 6px; padding: 8px; }
             header .logo b { display: none; }
-            main { padding: 10px; }
+            main { padding: 10px 10px 0; }
             h1 { font-size: 17px; }
             .search button { width: 46px; }
             .actions .btn { flex: 1; }
             .player { border-radius: 0; margin-left: -10px; margin-right: -10px; }
-            .chat-wrap { height: 280px; }
+            .chat-wrap { height: calc(100dvh - 310px); min-height: 220px; border-radius: 14px 14px 0 0; border-bottom: 0; margin-left: -10px; margin-right: -10px; }
         }
     </style>
 </head>
@@ -710,8 +712,10 @@ UI_TEMPLATE = """
                     <form class="chat-bar" id="chatForm">
                         <button type="button" class="av-btn off" id="micBtn" aria-label="Toggle Mic" title="Mic Off"><svg><use href="#mic-off"/></svg></button>
                         <button type="button" class="av-btn on" id="speakerBtn" aria-label="Toggle Speaker" title="Speaker On"><svg><use href="#speaker"/></svg></button>
-                        <input type="text" id="chatInput" placeholder="Message room..." autocomplete="off">
-                        <button type="submit" class="send-btn" aria-label="Send"><svg><use href="#send"/></svg></button>
+                        <div class="chat-input-box">
+                            <input type="text" id="chatInput" placeholder="Message room..." autocomplete="off">
+                            <button type="submit" class="send-btn" aria-label="Send"><svg><use href="#send"/></svg></button>
+                        </div>
                     </form>
                 </section>
 
