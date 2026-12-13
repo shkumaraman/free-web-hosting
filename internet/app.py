@@ -93,7 +93,7 @@ def storage_shim(domain):
     dom_json = json.dumps(domain)
     return (
         f'<base href="/site/{quote(domain)}/">'
-        f'<script>(function(){{const P="bharat_ns_"+{dom_json}+":";'
+        f'<script>(function(){{const P="ns_"+{dom_json}+":";'
         f'function mk(st){{return{{get length(){{let c=0;for(let i=0;i<st.length;i++)if(st.key(i).startsWith(P))c++;return c}},'
         f'key(n){{let k=[];for(let i=0;i<st.length;i++)if(st.key(i).startsWith(P))k.push(st.key(i).slice(P.length));return k[n]??null}},'
         f'getItem(k){{return st.getItem(P+k)}},setItem(k,v){{st.setItem(P+k,String(v))}},removeItem(k){{st.removeItem(P+k)}},'
@@ -138,7 +138,7 @@ def recv_exact(sock, size):
     while len(buf) < size:
         chunk = sock.recv(min(65536, size - len(buf)))
         if not chunk:
-            raise ConnectionError("connection closed")
+            raise ConnectionError("Connection closed")
         buf.extend(chunk)
     return bytes(buf)
 
@@ -146,7 +146,7 @@ def recv_exact(sock, size):
 def fetch_node(dns, domain, path):
     ip = ipaddress.IPv6Address(dns["aaaa"])
     if not ip.is_global or ip.ipv4_mapped:
-        raise ValueError("only public IPv6 allowed")
+        raise ValueError("Only global IPv6 addresses are allowed")
     key = dns["enc_key"].encode()
     nonce = os.urandom(16)
     enc = cipher(json.dumps({"domain": domain, "path": path}).encode(), nonce, key)
@@ -157,11 +157,11 @@ def fetch_node(dns, domain, path):
         s.sendall(len(packet).to_bytes(4, "big") + packet)
         size = int.from_bytes(recv_exact(s, 4), "big")
         if not 48 <= size <= MAX_BODY:
-            raise ValueError("bad response size")
+            raise ValueError("Invalid response size")
         resp = recv_exact(s, size)
     r_nonce, tag, body = resp[:16], resp[16:48], resp[48:]
     if not hmac.compare_digest(tag, hmac.new(key, r_nonce + body, hashlib.sha256).digest()):
-        raise ValueError("HMAC mismatch")
+        raise ValueError("HMAC verification failed")
     return json.loads(cipher(body, r_nonce, key))
 
 
@@ -182,7 +182,7 @@ def parse_github_input(repo_input, branch_input):
     m2 = re.match(r"^([a-zA-Z0-9_.-]+)/([a-zA-Z0-9_.-]+)$", raw)
     if m2:
         return m2.group(1), m2.group(2), branch, ""
-    raise ValueError("Sahi GitHub repo URL ya owner/repo dalein.")
+    raise ValueError("Enter a valid GitHub repository URL or owner/repo.")
 
 
 def import_github_files(repo_input, branch_input):
@@ -193,25 +193,25 @@ def import_github_files(repo_input, branch_input):
     for b in branches:
         url = f"https://codeload.github.com/{quote(owner)}/{quote(repo)}/zip/refs/heads/{quote(b)}"
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "BharatRegistryBot/1.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "DomainRegistryBot/1.0"})
             with urllib.request.urlopen(req, timeout=15) as resp:
                 zip_bytes = resp.read(MAX_BODY + 1)
                 if len(zip_bytes) > MAX_BODY:
-                    raise ValueError("Repository size 16MB se zyada hai.")
+                    raise ValueError("Repository size exceeds 16 MB limit.")
                 used_branch = b
                 break
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 continue
-            raise ValueError(f"GitHub error: {e.code}")
+            raise ValueError(f"GitHub HTTP error: {e.code}")
     if not zip_bytes:
-        raise ValueError("GitHub repository ya branch nahi mili.")
+        raise ValueError("GitHub repository or branch not found.")
 
     files = {}
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
         names = zf.namelist()
         if not names:
-            raise ValueError("Repository khali hai.")
+            raise ValueError("Repository is empty.")
         root_prefix = names[0].split("/", 1)[0] + "/"
         full_prefix = root_prefix + (subpath + "/" if subpath else "")
         for info in zf.infolist():
@@ -225,7 +225,7 @@ def import_github_files(repo_input, branch_input):
             data = zf.read(info.filename)
             files[rel] = {"b64": base64.b64encode(data).decode("ascii")}
     if not files:
-        raise ValueError("Repository me koi valid web file nahi mili.")
+        raise ValueError("No valid web files found in repository.")
     return files, f"{owner}/{repo}@{used_branch}"
 
 
@@ -293,7 +293,7 @@ summary{cursor:pointer;font-weight:600;font-size:13px;user-select:none}
 <button onclick="history.back()" aria-label="Back"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg></button>
 <button onclick="history.forward()" aria-label="Forward"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg></button>
 <button onclick="render()" aria-label="Reload"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg></button>
-<form id="go"><input id="addr" aria-label="Address" placeholder="Domain dalein ya search karein" autocomplete="off" autocapitalize="off"></form>
+<form id="go"><input id="addr" aria-label="Address" placeholder="Search or enter domain" autocomplete="off" autocapitalize="off"></form>
 <button onclick="togglePanel()" aria-label="Menu"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg></button>
 </header>
 <div id="view"></div>
@@ -310,8 +310,8 @@ summary{cursor:pointer;font-weight:600;font-size:13px;user-select:none}
 
 <section id="p1">
 <div id="reg-view">
-<label>Domain<input id="domain" placeholder="name.extension" autocapitalize="off"></label>
-<label>Owner PIN (kam se kam 4)<input id="pin" type="password" autocomplete="new-password"></label>
+<label>Domain<input id="domain" placeholder="example.extension" autocapitalize="off"></label>
+<label>Owner PIN (minimum 4 characters)<input id="pin" type="password" autocomplete="new-password"></label>
 <button class="main" onclick="registerDomain()">Register Domain</button>
 <output id="status1" role="status"></output>
 
@@ -330,8 +330,8 @@ summary{cursor:pointer;font-weight:600;font-size:13px;user-select:none}
 <strong id="m-title" style="color:var(--blue);word-break:break-all"></strong>
 </div>
 
-<label>Owner PIN<input id="m-pin" type="password" placeholder="Verify owner PIN"></label>
-<button class="sec" onclick="unlockManage()">Load Domain Settings</button>
+<label>Owner PIN<input id="m-pin" type="password" placeholder="Enter Owner PIN"></label>
+<button class="sec" onclick="unlockManage()">Unlock Domain Settings</button>
 <output id="status-m" role="status"></output>
 
 <div id="m-body" hidden>
@@ -346,23 +346,24 @@ summary{cursor:pointer;font-weight:600;font-size:13px;user-select:none}
 </div>
 
 <details>
-<summary>Domain Records (Optional)</summary>
-<label>Target Domain / Subdomain<input id="rec-target" autocapitalize="off"></label>
-<label>CNAME Alias (optional)<input id="cname" placeholder="www.name.extension" autocapitalize="off"></label>
-<label>External IPv6 Address (optional)<input id="aaaa" placeholder="2401:4900:..." autocapitalize="off"></label>
-<label>Port (optional)<input id="port" type="number" min="1" max="65535" placeholder="9443"></label>
-<label>Encryption Key (optional)<input id="enc_key" type="password"></label>
-<button class="main" onclick="saveRecords()">Save Domain Records</button>
+<summary>DNS Records</summary>
+<label>Target Host<input id="rec-target" autocapitalize="off"></label>
+<label>CNAME Record<input id="cname" placeholder="www.example.extension" autocapitalize="off"></label>
+<label>AAAA Record (IPv6)<input id="aaaa" placeholder="2401:4900:..." autocapitalize="off"></label>
+<label>Port<input id="port" type="number" min="1" max="65535" placeholder="9443"></label>
+<label>Encryption Key<input id="enc_key" type="password"></label>
+<button class="main" onclick="saveRecords()">Save DNS Records</button>
+<button class="sec" onclick="clearRecords()">Clear DNS Records</button>
 </details>
 </div>
 </div>
 </section>
 
 <section id="p2" hidden>
-<label>Domain ya Subdomain<input id="h-domain" placeholder="name.extension ya blog.name.extension" autocapitalize="off"></label>
+<label>Domain or Subdomain<input id="h-domain" placeholder="example.extension" autocapitalize="off"></label>
 <label>Owner PIN<input id="h-pin" type="password"></label>
-<label>GitHub Repository (URL ya owner/repo)<input id="gh-repo" placeholder="https://github.com/username/repo" autocapitalize="off"></label>
-<label>Branch (optional, default main/master)<input id="gh-branch" placeholder="main" autocapitalize="off"></label>
+<label>GitHub Repository (URL or owner/repo)<input id="gh-repo" placeholder="https://github.com/username/repo" autocapitalize="off"></label>
+<label>Branch (default: main/master)<input id="gh-branch" placeholder="main" autocapitalize="off"></label>
 <button class="main" onclick="importGithub()">Import from GitHub</button>
 <output id="status2" role="status"></output>
 </section>
@@ -396,7 +397,7 @@ async function api(path, body) {
     });
     return await r.json();
   } catch (e) {
-    return {ok: false, message: 'Server se connect nahi hua.'};
+    return {ok: false, message: 'Unable to connect to server.'};
   }
 }
 
@@ -462,14 +463,14 @@ async function refreshDomains() {
   const d = await api('domains', {});
   const box = $('dom-items');
   if (!d.ok || !d.domains || d.domains.length === 0) {
-    box.innerHTML = '<p class="dom-meta">Abhi koi domain registered nahi hai.</p>';
+    box.innerHTML = '<p class="dom-meta">No domains registered yet.</p>';
     return;
   }
   box.innerHTML = d.domains.map(item =>
     `<div class="dom-item">
       <div>
         <div class="dom-name" onclick="openSite('${esc(item.domain)}')">${esc(item.domain)}</div>
-        <div class="dom-meta">${item.sub_count ? item.sub_count + ' subdomains • ' : ''}${item.github ? esc(item.github) : 'No repo'}</div>
+        <div class="dom-meta">${item.sub_count ? item.sub_count + ' subdomains • ' : ''}${item.github ? esc(item.github) : 'No repository'}</div>
       </div>
       <button class="mini-btn" onclick="openManage('${esc(item.domain)}')">Manage</button>
     </div>`
@@ -520,12 +521,12 @@ function renderManageData(d) {
   $('enc_key').value = dns.enc_key || '';
   const subs = d.subdomains || [];
   $('sub-list').innerHTML = subs.length === 0
-    ? '<p class="dom-meta">Abhi koi subdomain nahi hai.</p>'
+    ? '<p class="dom-meta">No subdomains created yet.</p>'
     : subs.map(s =>
       `<div class="dom-item">
         <div>
           <div class="dom-name" onclick="openSite('${esc(s.domain)}')">${esc(s.domain)}</div>
-          <div class="dom-meta">${s.github ? esc(s.github) : 'No repo'}</div>
+          <div class="dom-meta">${s.github ? esc(s.github) : 'No repository'}</div>
         </div>
         <div class="row">
           <button class="mini-btn" onclick="loadTargetRecords('${esc(s.domain)}')">Records</button>
@@ -549,7 +550,7 @@ async function createSubdomain() {
 async function loadTargetRecords(targetDom) {
   $('rec-target').value = targetDom;
   const d = await api('manage_info', {domain: targetDom, pin: val('m-pin')});
-  say('status-m', d.ok ? targetDom + ' records loaded.' : d.message, d.ok);
+  say('status-m', d.ok ? 'Loaded DNS records for ' + targetDom + '.' : d.message, d.ok);
   if (d.ok) {
     const dns = d.dns || {};
     $('cname').value = dns.cname || '';
@@ -572,6 +573,14 @@ async function saveRecords() {
   say('status-m', d.message, d.ok);
 }
 
+async function clearRecords() {
+  $('cname').value = '';
+  $('aaaa').value = '';
+  $('port').value = '';
+  $('enc_key').value = '';
+  await saveRecords();
+}
+
 function deployFor(targetDom) {
   $('h-domain').value = targetDom;
   $('h-pin').value = val('m-pin');
@@ -583,7 +592,7 @@ async function importGithub() {
   const pin = val('h-pin');
   const repo = val('gh-repo');
   const branch = val('gh-branch');
-  say('status2', 'GitHub se import ho raha hai...', true);
+  say('status2', 'Importing from GitHub...', true);
   const d = await api('github_import', {domain, pin, repo, branch});
   say('status2', d.message, d.ok);
   if (d.ok) {
@@ -604,7 +613,7 @@ async function backup() {
 
 async function restore() {
   const f = $('restore-file').files[0];
-  if (!f) return say('status3', 'Pehle JSON file chunein.', false);
+  if (!f) return say('status3', 'Please select a JSON file first.', false);
   try {
     const parsed = JSON.parse(await f.text());
     const d = await api('restore', {data: parsed});
@@ -614,7 +623,7 @@ async function restore() {
       render();
     }
   } catch (e) {
-    say('status3', 'Valid JSON file nahi hai.', false);
+    say('status3', 'Invalid JSON file.', false);
   }
 }
 
@@ -659,7 +668,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/resolve":
             dom = qs.get("domain", [""])[0].strip().lower()
             if not dom:
-                return self.reply(False, "domain parameter required", status=400, cors=True)
+                return self.reply(False, "Domain parameter is required.", status=400, cors=True)
             db = load_db()
             name, site = find_site(db, dom)
             if not site:
@@ -722,7 +731,7 @@ class Handler(BaseHTTPRequestHandler):
                 body = base64.b64decode(ext["b64"]) if "b64" in ext else ext["html"].encode()
                 mime = str(ext.get("mime", "text/html; charset=utf-8"))
                 if "\r" in mime or "\n" in mime:
-                    raise ValueError("bad mime")
+                    raise ValueError("Invalid MIME header")
             except socket.timeout:
                 return self.error("timeout", host, 504)
             except OSError:
@@ -746,14 +755,14 @@ class Handler(BaseHTTPRequestHandler):
         try:
             size = int(self.headers.get("Content-Length", 0))
             if not 0 < size <= MAX_BODY:
-                return self.reply(False, "Request bahut badi hai ya khali hai.")
+                return self.reply(False, "Request body is empty or exceeds size limit.")
             if not self.headers.get("Content-Type", "").startswith("application/json"):
-                return self.reply(False, "Invalid request.")
+                return self.reply(False, "Invalid content type.")
             data = json.loads(self.rfile.read(size))
             with LOCK:
                 self.api(urlparse(self.path).path, data)
         except (ValueError, KeyError, TypeError, AttributeError) as e:
-            self.reply(False, str(e) or "Invalid data. Fields check karein.")
+            self.reply(False, str(e) or "Invalid request payload.")
 
     def api(self, path, p):
         db = load_db()
@@ -782,7 +791,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(True, domains=items)
 
         if path == "/api/backup":
-            return self.reply(True, f"{len(db['domains'])} domains backup ready.", data=db)
+            return self.reply(True, f"Backup ready for {len(db['domains'])} domains.", data=db)
 
         if path == "/api/restore":
             new = p.get("data")
@@ -790,22 +799,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(False, "Invalid backup JSON format.")
             for name, s in new["domains"].items():
                 if not DOMAIN_RE.match(name) or not isinstance(s, dict):
-                    return self.reply(False, f"Invalid record: {name}")
+                    return self.reply(False, f"Invalid domain record: {name}")
                 for f in s.get("files", {}).values():
                     base64.b64decode(f["b64"], validate=True)
             save_db(new)
-            return self.reply(True, f"{len(new['domains'])} domains restore ho gaye.")
+            return self.reply(True, f"Restored {len(new['domains'])} domains.")
 
         if path == "/api/register":
             domain = p.get("domain", "").strip().lower()
             pin = p.get("pin", "")
             if not DOMAIN_RE.match(domain) or len(pin) < 4:
-                return self.reply(False, "Sahi domain (name.extension) aur 4+ PIN dalein.")
+                return self.reply(False, "Enter a valid domain (example.extension) and a PIN of at least 4 characters.")
             if domain in db["domains"]:
                 return self.reply(False, "Already registered.")
             parent_name, _ = find_parent_in_db(db, domain)
             if parent_name:
-                return self.reply(False, f"Yeh {parent_name} ka subdomain hai. Manage me jakar banayein.")
+                return self.reply(False, f"Subdomain of {parent_name}. Create it from the Manage panel.")
             salt = os.urandom(16).hex()
             db["domains"][domain] = {
                 "salt": salt,
@@ -814,7 +823,7 @@ class Handler(BaseHTTPRequestHandler):
                 "files": {}
             }
             save_db(db)
-            return self.reply(True, f"{domain} register ho gaya.")
+            return self.reply(True, f"{domain} registered successfully.")
 
         if path == "/api/manage_info":
             domain = p.get("domain", "").strip().lower()
@@ -822,9 +831,9 @@ class Handler(BaseHTTPRequestHandler):
             site = db["domains"].get(domain)
             _, owner_site = get_owner_site(db, domain)
             if not site or not owner_site:
-                return self.reply(False, "Domain nahi mila.")
+                return self.reply(False, "Domain not found.")
             if not pin_ok(owner_site, pin):
-                return self.reply(False, "Galat Owner PIN.")
+                return self.reply(False, "Invalid Owner PIN.")
             subs = [
                 {"domain": k, "github": v.get("github", "")}
                 for k, v in db["domains"].items()
@@ -838,11 +847,11 @@ class Handler(BaseHTTPRequestHandler):
             pin = p.get("pin", "")
             root_name, owner_site = get_owner_site(db, parent)
             if not owner_site:
-                return self.reply(False, "Parent domain nahi mila.")
+                return self.reply(False, "Parent domain not found.")
             if not pin_ok(owner_site, pin):
-                return self.reply(False, "Galat Owner PIN.")
+                return self.reply(False, "Invalid Owner PIN.")
             if not SUB_LABEL_RE.match(prefix):
-                return self.reply(False, "Sahi subdomain naam dalein (jaise blog ya app).")
+                return self.reply(False, "Enter a valid subdomain label (e.g., blog or app).")
             sub_domain = f"{prefix}.{parent}"
             if not DOMAIN_RE.match(sub_domain):
                 return self.reply(False, "Invalid subdomain format.")
@@ -854,7 +863,7 @@ class Handler(BaseHTTPRequestHandler):
                 "files": {}
             }
             save_db(db)
-            return self.reply(True, f"{sub_domain} ban gaya.")
+            return self.reply(True, f"{sub_domain} created.")
 
         if path == "/api/records_update":
             domain = p.get("domain", "").strip().lower()
@@ -862,13 +871,13 @@ class Handler(BaseHTTPRequestHandler):
             site = db["domains"].get(domain)
             _, owner_site = get_owner_site(db, domain)
             if not site or not owner_site:
-                return self.reply(False, "Domain nahi mila.")
+                return self.reply(False, "Domain not found.")
             if not pin_ok(owner_site, pin):
-                return self.reply(False, "Galat Owner PIN.")
+                return self.reply(False, "Invalid Owner PIN.")
             d = p.get("dns", {})
             cname = d.get("cname", "").strip().lower()
             if cname and not (DOMAIN_RE.match(cname) and cname.endswith("." + domain) and cname not in db["domains"]):
-                return self.reply(False, f"CNAME .{domain} par khatam hona chahiye aur free hona chahiye.")
+                return self.reply(False, f"CNAME must end with .{domain} and not be registered.")
             aaaa = d.get("aaaa", "").strip()
             port_raw = str(d.get("port", "")).strip()
             enc_key = d.get("enc_key", "").strip()
@@ -877,17 +886,17 @@ class Handler(BaseHTTPRequestHandler):
                 dns["cname"] = cname
             if aaaa or port_raw or enc_key:
                 if not (aaaa and port_raw and enc_key):
-                    return self.reply(False, "External node ke liye IPv6, Port aur Key teeno dalein ya sab khali chhodein.")
+                    return self.reply(False, "Provide IPv6 address, Port, and Encryption Key together, or clear all fields.")
                 ip = ipaddress.IPv6Address(aaaa)
                 if not ip.is_global or ip.ipv4_mapped:
-                    return self.reply(False, "Sirf valid public IPv6 address dalein.")
+                    return self.reply(False, "Enter a valid global IPv6 address.")
                 port_num = int(port_raw)
                 if not 0 < port_num < 65536:
-                    return self.reply(False, "Port 1 se 65535 ke beech hona chahiye.")
+                    return self.reply(False, "Port must be between 1 and 65535.")
                 dns.update(aaaa=str(ip), port=port_num, enc_key=enc_key)
             site["dns"] = dns
             save_db(db)
-            return self.reply(True, f"{domain} ke records save ho gaye.")
+            return self.reply(True, f"DNS records updated for {domain}.")
 
         if path == "/api/github_import":
             domain = p.get("domain", "").strip().lower()
@@ -895,14 +904,14 @@ class Handler(BaseHTTPRequestHandler):
             site = db["domains"].get(domain)
             _, owner_site = get_owner_site(db, domain)
             if not site or not owner_site:
-                return self.reply(False, "Yeh domain ya subdomain registered nahi hai.")
+                return self.reply(False, "Domain or subdomain is not registered.")
             if not pin_ok(owner_site, pin):
-                return self.reply(False, "Galat Owner PIN.")
+                return self.reply(False, "Invalid Owner PIN.")
             files, ref = import_github_files(p.get("repo", ""), p.get("branch", ""))
             site["files"] = files
             site["github"] = ref
             save_db(db)
-            return self.reply(True, f"{ref} se {len(files)} files {domain} par deploy ho gayi.")
+            return self.reply(True, f"Deployed {len(files)} files from {ref} to {domain}.")
 
         self.reply(False, "Unknown request.")
 
