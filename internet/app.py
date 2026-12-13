@@ -881,11 +881,88 @@ class Handler(BaseHTTPRequestHandler):
     def do_PATCH(self):
         self.error("405", self.headers.get("Host", "localhost"))
 
+    def serve_hosted_site(self, host, raw_sub, query_str, head_only=False):
+        if not host or not DOMAIN_RE.match(host):
+            return self.error("400", host or "invalid-host", head_only=head_only)
+        try:
+            sub = clean_subpath(raw_sub)
+        except PermissionError:
+            return self.error("403", host, head_only=head_only)
+
+        conn = get_db()
+        try:
+            name, row = find_site(conn, host)
+        except RedirectLoopError:
+            return self.error("loop", host, head_only=head_only)
+        finally:
+            conn.close()
+
+        if not row:
+            return self.error("nx", host, head_only=head_only)
+
+        dns = json.loads(row["dns_json"] or "{}")
+        if dns.get("aaaa") and dns.get("port"):
+            try:
+                ext = fetch_node(dns, name, "/" + sub)
+                body = base64.b64decode(ext["b64"]) if "b64" in ext else ext["html"].encode()
+                mime = str(ext.get("mime", "text/html; charset=utf-8"))
+                if "\r" in mime or "\n" in mime:
+                    raise ValueError("Invalid MIME header")
+            except NodeCertificateError:
+                return self.error("cert", host, head_only=head_only)
+            except socket.timeout:
+                return self.error("timeout", host, head_only=head_only)
+            except ConnectionRefusedError:
+                return self.error("refused", host, head_only=head_only)
+            except (ConnectionResetError, BrokenPipeError):
+                return self.error("reset", host, head_only=head_only)
+            except OSError as e:
+                if e.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL):
+                    return self.error("unreachable", host, head_only=head_only)
+                return self.error("refused", host, head_only=head_only)
+            except Exception:
+                return self.error("bad", host, head_only=head_only)
+
+            if mime.startswith("text/html"):
+                body = inject_html_runtime(body, host)
+            return self.send(body, mime, site=True, head_only=head_only)
+
+        files = json.loads(row["files_json"] or "{}")
+        entry = files.get(sub)
+        if not entry and f"{sub}/index.html" in files:
+            self.send_response(301)
+            loc = (f"/{quote(sub)}/" if self.path.startswith("http") else f"/site/{quote(host)}/{quote(sub)}/") + (f"?{query_str}" if query_str else "")
+            self.send_header("Location", loc)
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
+        if not entry:
+            return self.error("404", host, head_only=head_only)
+        body = base64.b64decode(entry["b64"])
+        mime = guess_mime(sub)
+        if mime.startswith("text/html"):
+            body = inject_html_runtime(body, host)
+        self.send(body, mime, site=True, head_only=head_only)
+
     def handle_read(self, head_only=False):
         try:
             parsed = urlparse(self.path)
             path = parsed.path
             qs = parse_qs(parsed.query)
+
+            if parsed.scheme in ("http", "https") and parsed.hostname:
+                return self.serve_hosted_site(parsed.hostname.lower(), path.lstrip("/"), parsed.query, head_only=head_only)
+
+            hdr_host = self.headers.get("Host", "").split(":")[0].strip().lower()
+            if hdr_host and DOMAIN_RE.match(hdr_host) and not hdr_host.endswith(".onrender.com") and hdr_host not in ("localhost", "127.0.0.1"):
+                conn = get_db()
+                try:
+                    _, matched = find_site(conn, hdr_host)
+                except RedirectLoopError:
+                    return self.error("loop", hdr_host, head_only=head_only)
+                finally:
+                    conn.close()
+                if matched:
+                    return self.serve_hosted_site(hdr_host, path.lstrip("/"), parsed.query, head_only=head_only)
 
             if path == "/":
                 return self.send(UI.encode(), "text/html; charset=utf-8", head_only=head_only)
@@ -962,63 +1039,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 return self.end_headers()
 
-            try:
-                sub = clean_subpath(raw_sub)
-            except PermissionError:
-                return self.error("403", host, head_only=head_only)
-
-            conn = get_db()
-            try:
-                name, row = find_site(conn, host)
-            except RedirectLoopError:
-                return self.error("loop", host, head_only=head_only)
-            finally:
-                conn.close()
-
-            if not row:
-                return self.error("nx", host, head_only=head_only)
-
-            dns = json.loads(row["dns_json"] or "{}")
-            if dns.get("aaaa") and dns.get("port"):
-                try:
-                    ext = fetch_node(dns, name, "/" + sub)
-                    body = base64.b64decode(ext["b64"]) if "b64" in ext else ext["html"].encode()
-                    mime = str(ext.get("mime", "text/html; charset=utf-8"))
-                    if "\r" in mime or "\n" in mime:
-                        raise ValueError("Invalid MIME header")
-                except NodeCertificateError:
-                    return self.error("cert", host, head_only=head_only)
-                except socket.timeout:
-                    return self.error("timeout", host, head_only=head_only)
-                except ConnectionRefusedError:
-                    return self.error("refused", host, head_only=head_only)
-                except (ConnectionResetError, BrokenPipeError):
-                    return self.error("reset", host, head_only=head_only)
-                except OSError as e:
-                    if e.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL):
-                        return self.error("unreachable", host, head_only=head_only)
-                    return self.error("refused", host, head_only=head_only)
-                except Exception:
-                    return self.error("bad", host, head_only=head_only)
-
-                if mime.startswith("text/html"):
-                    body = inject_html_runtime(body, host)
-                return self.send(body, mime, site=True, head_only=head_only)
-
-            files = json.loads(row["files_json"] or "{}")
-            entry = files.get(sub)
-            if not entry and f"{sub}/index.html" in files:
-                self.send_response(301)
-                self.send_header("Location", f"/site/{quote(host)}/{quote(sub)}/" + (f"?{parsed.query}" if parsed.query else ""))
-                self.send_header("Content-Length", "0")
-                return self.end_headers()
-            if not entry:
-                return self.error("404", host, head_only=head_only)
-            body = base64.b64decode(entry["b64"])
-            mime = guess_mime(sub)
-            if mime.startswith("text/html"):
-                body = inject_html_runtime(body, host)
-            self.send(body, mime, site=True, head_only=head_only)
+            self.serve_hosted_site(host, raw_sub, parsed.query, head_only=head_only)
         except Exception:
             self.error("500", self.headers.get("Host", "localhost"), head_only=head_only)
 
