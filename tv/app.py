@@ -1,7 +1,12 @@
 import gzip
+import hmac
+import ipaddress
 import os
 import re
+import socket
+import threading
 import time
+import uuid
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import unquote, urlencode, urljoin, urlparse
@@ -27,6 +32,10 @@ HEADERS = {
 SITEMAP_CACHE = {"urls": [], "failed": 0, "expires": 0}
 PER_PAGE = 60
 
+ROOMS = {}
+ROOMS_LOCK = threading.Lock()
+ROOM_TTL = 14400
+
 JUNK_TEXT = re.compile(
     r"\[email\s*protected\]|DMCA\s*Complaint(\s*\(\s*Instant\s*Removal\s*\))?",
     re.IGNORECASE,
@@ -36,6 +45,36 @@ JUNK_URL = re.compile(r"email-protection|dmca[-_]?complaint", re.IGNORECASE)
 
 def clean_text(text):
     return " ".join(JUNK_TEXT.sub(" ", text).split()).strip(" -|:,")
+
+
+def is_web_url(url):
+    return (
+        isinstance(url, str)
+        and len(url) < 2048
+        and url.startswith(("http://", "https://"))
+    )
+
+
+def is_public_url(url):
+    try:
+        infos = socket.getaddrinfo(urlparse(url).hostname, None)
+        return is_web_url(url) and all(
+            ipaddress.ip_address(i[4][0].split("%")[0]).is_global for i in infos
+        )
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def safe_get(session, url, **kwargs):
+    for _ in range(6):
+        if not is_public_url(url):
+            raise ValueError("Blocked URL")
+        resp = session.get(url, allow_redirects=False, **kwargs)
+        if not resp.is_redirect:
+            return resp
+        url = urljoin(url, resp.headers["Location"])
+        resp.close()
+    raise ValueError("Too many redirects")
 
 
 def fetch_sitemap(sitemap_url):
@@ -84,7 +123,6 @@ def parse_sitemap(sitemap_url):
         failed=failed,
         expires=time.time() + (60 if failed else 3600),
     )
-    print(f"Sitemap: {len(urls)} URLs, {failed} files failed")
     return SITEMAP_CACHE["urls"]
 
 
@@ -104,7 +142,7 @@ def slug_name(url):
 def page_card(url):
     name = ""
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=8, stream=True)
+        resp = safe_get(requests, url, headers=HEADERS, timeout=8, stream=True)
         try:
             if "text/html" in resp.headers.get("Content-Type", "").lower():
                 soup = BeautifulSoup(resp.text, "html.parser")
@@ -112,7 +150,7 @@ def page_card(url):
                     name = clean_text(soup.title.string)
         finally:
             resp.close()
-    except requests.RequestException as e:
+    except (requests.RequestException, ValueError) as e:
         print(f"Page error ({url}): {e}")
     return {"url": url, "name": name or slug_name(url)}
 
@@ -160,7 +198,7 @@ def extract_verified_links(html, base_url):
 
 
 def get_final_cdn_url(url, session):
-    resp = session.get(url, allow_redirects=True, timeout=15, stream=True)
+    resp = safe_get(session, url, timeout=15, stream=True)
     try:
         return resp.url, resp.headers.get("Content-Type", "").lower()
     finally:
@@ -171,7 +209,7 @@ def resolve_page_or_media(target_url):
     session = requests.Session()
     session.headers.update(HEADERS)
 
-    resp = session.get(target_url, allow_redirects=True, timeout=15, stream=True)
+    resp = safe_get(session, target_url, timeout=15, stream=True)
     try:
         resp.raise_for_status()
         final_url = resp.url
@@ -185,7 +223,7 @@ def resolve_page_or_media(target_url):
             or "video/" in content_type
             or "audio/" in content_type
             or "octet-stream" in content_type
-            or path.endswith((".mp4", ".mp3", ".mkv", ".webm", ".m4a"))
+            or path.endswith((".mp4", ".mp3", ".mkv", ".webm", ".m4a", ".m3u8"))
         )
 
         if is_direct_media:
@@ -193,6 +231,7 @@ def resolve_page_or_media(target_url):
                 (".mp3", ".m4a")
             )
             return {
+                "page_url": target_url,
                 "media_kind": "audio" if is_audio else "video",
                 "stream_url": final_url,
                 "title": (
@@ -257,6 +296,7 @@ def resolve_page_or_media(target_url):
             media_kind = "audio"
 
     return {
+        "page_url": target_url,
         "media_kind": media_kind,
         "stream_url": direct_stream,
         "title": title,
@@ -264,6 +304,24 @@ def resolve_page_or_media(target_url):
         "verified_servers": verified_servers,
         "other_links": other_links[:40],
     }
+
+
+def cleanup_rooms():
+    now = time.time()
+    stale = []
+    for rid, room in ROOMS.items():
+        active_members = {
+            pid: m
+            for pid, m in room["members"].items()
+            if now - m["last_seen"] < 25
+        }
+        room["members"] = active_members
+        if now - room["created_at"] > ROOM_TTL or (
+            not active_members and now - room["last_active"] > 120
+        ):
+            stale.append(rid)
+    for rid in stale:
+        ROOMS.pop(rid, None)
 
 
 UI_TEMPLATE = """
@@ -275,6 +333,7 @@ UI_TEMPLATE = """
     <meta name="color-scheme" content="light">
     <meta name="referrer" content="no-referrer">
     <title>{% if data %}{{ data.title }} - {% endif %}StreamBox</title>
+    <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.20/dist/hls.min.js"></script>
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; }
         html { -webkit-text-size-adjust: 100%; }
@@ -286,11 +345,19 @@ UI_TEMPLATE = """
         .logo { display: inline-flex; align-items: center; gap: 6px; font-size: 20px; font-weight: 700; letter-spacing: -0.5px; flex: none; }
         .logo svg { width: 30px; height: 30px; fill: #f00; stroke: none; }
 
+        .icon-btn { width: 40px; height: 40px; flex: none; display: inline-grid; place-items: center; border: 0; border-radius: 50%; background: transparent; color: #0f0f0f; cursor: pointer; position: relative; }
+        .icon-btn:hover { background: #f2f2f2; }
+        .icon-btn.danger { color: #c5221f; }
+        .icon-btn.danger:hover { background: #fdecea; }
+        .badge { position: absolute; top: 3px; right: 3px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: #0f0f0f; color: #fff; font-size: 10px; font-weight: 700; display: grid; place-items: center; }
+
         .search { display: flex; width: 100%; min-width: 0; height: 44px; }
         .search input { flex: 1; min-width: 0; padding: 0 18px; font: inherit; font-size: 16px; color: inherit; background: #fff; border: 1px solid #ccc; border-radius: 22px 0 0 22px; outline: none; }
         .search input:focus { border-color: #065fd4; }
         .search button { width: 60px; flex: none; display: grid; place-items: center; background: #f8f8f8; color: #0f0f0f; border: 1px solid #ccc; border-left: 0; border-radius: 0 22px 22px 0; cursor: pointer; }
         .search button:hover { background: #eee; }
+
+        .top-float { position: fixed; top: calc(10px + env(safe-area-inset-top)); left: calc(12px + env(safe-area-inset-left)); z-index: 15; }
 
         .home { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; padding: 0 16px 10vh; }
         .home .logo { font-size: 34px; }
@@ -306,22 +373,26 @@ UI_TEMPLATE = """
         .btn.active { background: #0f0f0f; color: #fff; }
         [hidden] { display: none !important; }
 
-        header { position: sticky; top: 0; z-index: 10; background: #fff; border-bottom: 1px solid #e5e5e5; padding: 8px 16px; display: flex; align-items: center; gap: 16px; }
+        header { position: sticky; top: 0; z-index: 10; background: #fff; border-bottom: 1px solid #e5e5e5; padding: 8px 12px; display: flex; align-items: center; gap: 10px; }
         header .search { max-width: 600px; margin: 0 auto; height: 40px; }
+        .header-room-actions { display: flex; align-items: center; gap: 4px; margin-left: auto; flex: none; }
 
         main { width: 100%; max-width: 1100px; margin: 0 auto; padding: 16px; }
         h1 { font-size: 20px; line-height: 1.4; overflow-wrap: anywhere; }
         h2 { font-size: 16px; margin: 24px 0 12px; }
 
-        .player { background: #000; border-radius: 12px; overflow: hidden; margin-bottom: 14px; }
+        .player { background: #000; border-radius: 12px; overflow: hidden; margin-bottom: 14px; position: relative; }
         video { display: block; width: 100%; aspect-ratio: 16 / 9; max-height: 70vh; object-fit: contain; }
         .audio { background: #f2f2f2; padding: 16px; }
         audio { display: block; width: 100%; }
+        .sync-pill { position: absolute; top: 10px; right: 10px; background: rgba(15,15,15,0.78); color: #fff; font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 999px; pointer-events: none; }
+
         .url { margin-top: 6px; font-size: 13px; color: #606060; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
         .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; max-width: 100%; min-height: 40px; padding: 0 16px; border: 0; border-radius: 20px; background: #f2f2f2; color: #0f0f0f; font: inherit; font-size: 14px; font-weight: 500; cursor: pointer; }
         .btn:hover { background: #e5e5e5; }
         .btn.primary { background: #0f0f0f; color: #fff; }
+        .btn.primary:hover { background: #272727; }
         .btn span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .thumb { display: block; width: 100%; max-width: 480px; height: auto; border-radius: 12px; margin-top: 12px; }
 
@@ -330,22 +401,74 @@ UI_TEMPLATE = """
         .card:hover { background: #f2f2f2; }
         .card span { min-width: 0; font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
         .muted { color: #606060; }
-        .error { display: flex; gap: 10px; padding: 14px; border-radius: 12px; background: #fdecea; color: #a50e0e; overflow-wrap: anywhere; }
+        .error { display: flex; gap: 10px; padding: 14px; border-radius: 12px; background: #fdecea; color: #a50e0e; overflow-wrap: anywhere; margin-bottom: 12px; }
         .error div { min-width: 0; }
 
+        .backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45); z-index: 40; }
+        .drawer { position: fixed; top: 0; left: 0; bottom: 0; width: min(340px, 86vw); background: #fff; z-index: 50; display: flex; flex-direction: column; border-right: 1px solid #e5e5e5; transform: translateX(-100%); transition: transform 0.22s ease; }
+        .drawer.open { transform: translateX(0); }
+        .drawer-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; border-bottom: 1px solid #e5e5e5; }
+        .drawer-head strong { font-size: 16px; }
+        .drawer-search { padding: 10px 14px; border-bottom: 1px solid #f0f0f0; }
+        .drawer-search input { width: 100%; height: 38px; padding: 0 14px; border: 1px solid #ccc; border-radius: 19px; font: inherit; font-size: 14px; outline: none; }
+        .drawer-search input:focus { border-color: #065fd4; }
+        .room-list { flex: 1; overflow-y: auto; padding: 10px 14px; display: flex; flex-direction: column; gap: 8px; }
+        .room-item { display: flex; align-items: center; gap: 10px; padding: 12px; border: 1px solid #e5e5e5; border-radius: 12px; background: #fff; text-align: left; cursor: pointer; width: 100%; font: inherit; }
+        .room-item:hover { background: #f5f5f5; }
+        .room-item-info { flex: 1; min-width: 0; }
+        .room-item-title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .room-item-meta { font-size: 12px; color: #606060; margin-top: 2px; display: flex; align-items: center; gap: 6px; }
+
+        .modal-center { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 16px; }
+        .modal-card { width: 100%; max-width: 380px; background: #fff; border-radius: 16px; padding: 20px; box-shadow: 0 12px 36px rgba(0, 0, 0, 0.2); display: flex; flex-direction: column; gap: 12px; }
+        .modal-card h3 { font-size: 18px; }
+        .field { display: flex; flex-direction: column; gap: 5px; }
+        .field label { font-size: 12px; font-weight: 600; color: #444; }
+        .field input { height: 42px; padding: 0 14px; border: 1px solid #ccc; border-radius: 10px; font: inherit; font-size: 15px; outline: none; }
+        .field input:focus { border-color: #065fd4; }
+        .modal-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+
+        .sheet { position: fixed; left: 0; right: 0; bottom: 0; z-index: 60; background: #fff; border-radius: 18px 18px 0 0; max-height: 72vh; display: flex; flex-direction: column; box-shadow: 0 -8px 30px rgba(0, 0, 0, 0.18); transform: translateY(100%); transition: transform 0.22s ease; padding-bottom: env(safe-area-inset-bottom); }
+        .sheet.open { transform: translateY(0); }
+        .sheet-handle { width: 38px; height: 4px; border-radius: 2px; background: #ccc; margin: 10px auto 4px; }
+        .sheet-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 16px 12px; border-bottom: 1px solid #eee; }
+        .sheet-list { overflow-y: auto; padding: 10px 16px 18px; display: flex; flex-direction: column; gap: 8px; }
+        .member-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-radius: 10px; background: #f6f6f6; font-size: 14px; }
+        .member-tags { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #606060; }
+        .tag-host { background: #0f0f0f; color: #fff; padding: 2px 7px; border-radius: 999px; font-weight: 600; }
+
+        .chat-wrap { margin-top: 16px; border: 1px solid #e5e5e5; border-radius: 14px; display: flex; flex-direction: column; height: 340px; background: #fff; overflow: hidden; }
+        .chat-head { padding: 10px 14px; border-bottom: 1px solid #eee; display: flex; align-items: center; justify-content: space-between; font-size: 13px; background: #fafafa; }
+        .chat-messages { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+        .msg { font-size: 14px; line-height: 1.4; background: #f2f2f2; padding: 8px 12px; border-radius: 12px; align-self: flex-start; max-width: 85%; overflow-wrap: anywhere; }
+        .msg.me { background: #0f0f0f; color: #fff; align-self: flex-end; }
+        .msg.sys { background: transparent; color: #606060; font-size: 12px; align-self: center; padding: 2px 6px; }
+        .msg b { display: block; font-size: 11px; opacity: 0.75; margin-bottom: 2px; }
+        .chat-bar { display: flex; align-items: center; gap: 6px; padding: 8px; border-top: 1px solid #e5e5e5; background: #fff; }
+        .chat-bar input { flex: 1; min-width: 0; height: 40px; padding: 0 14px; border: 1px solid #ccc; border-radius: 20px; font: inherit; font-size: 14px; outline: none; }
+        .chat-bar input:focus { border-color: #065fd4; }
+        .av-btn { width: 40px; height: 40px; flex: none; border-radius: 50%; border: 0; background: #f2f2f2; color: #0f0f0f; display: grid; place-items: center; cursor: pointer; }
+        .av-btn.on { background: #0f0f0f; color: #fff; }
+        .av-btn.off { background: #fdecea; color: #c5221f; }
+        .send-btn { height: 40px; padding: 0 14px; border-radius: 20px; border: 0; background: #0f0f0f; color: #fff; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; flex: none; }
+
         @media (max-width: 600px) {
-            header { gap: 10px; padding: 8px 10px; }
+            header { gap: 6px; padding: 8px; }
             header .logo b { display: none; }
-            main { padding: 12px; }
+            main { padding: 10px; }
             h1 { font-size: 17px; }
-            .search button { width: 50px; }
+            .search button { width: 46px; }
             .actions .btn { flex: 1; }
+            .player { border-radius: 0; margin-left: -10px; margin-right: -10px; }
+            .chat-wrap { height: 300px; }
         }
     </style>
 </head>
 <body>
     <svg xmlns="http://www.w3.org/2000/svg" style="display:none">
         <symbol id="logo" viewBox="0 0 24 24"><rect x="1" y="4" width="22" height="16" rx="5"/><path d="M10 8.5v7l6-3.5z" fill="#fff"/></symbol>
+        <symbol id="menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+        <symbol id="close" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
         <symbol id="search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></symbol>
         <symbol id="play" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></symbol>
         <symbol id="video" viewBox="0 0 24 24"><rect x="2" y="5" width="14" height="14" rx="3"/><path d="m16 10 6-3.5v11L16 14"/></symbol>
@@ -353,6 +476,15 @@ UI_TEMPLATE = """
         <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 21h16"/></symbol>
         <symbol id="link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1 1"/><path d="M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1-1"/></symbol>
         <symbol id="alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4h.01"/></symbol>
+        <symbol id="users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+        <symbol id="share" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.59 13.51 6.83 3.98M15.41 6.51l-6.82 3.98"/></symbol>
+        <symbol id="trash" viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
+        <symbol id="mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 19v3M8 22h8"/></symbol>
+        <symbol id="mic-off" viewBox="0 0 24 24"><path d="m2 2 20 20M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V5a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2c0 .87-.16 1.71-.46 2.49M12 19v3M8 22h8"/></symbol>
+        <symbol id="speaker" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14"/></symbol>
+        <symbol id="speaker-off" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5zM23 9l-6 6M17 9l6 6"/></symbol>
+        <symbol id="send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></symbol>
+        <symbol id="lock" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
     </svg>
 
     {% macro logo() %}
@@ -370,7 +502,73 @@ UI_TEMPLATE = """
         <button type="button" class="btn" id="copy"><svg><use href="#copy"/></svg><span>Copy link</span></button>
     {% endmacro %}
 
+    <div class="backdrop" id="backdrop" hidden></div>
+
+    <aside class="drawer" id="drawer" aria-label="Rooms Menu">
+        <div class="drawer-head">
+            <strong>Watch Rooms</strong>
+            <button type="button" class="icon-btn" id="closeDrawer" aria-label="Close menu"><svg><use href="#close"/></svg></button>
+        </div>
+        <div class="drawer-search">
+            <input type="search" id="roomSearch" placeholder="Search rooms..." autocomplete="off">
+        </div>
+        <div class="room-list" id="roomList">
+            <p class="muted" style="font-size:13px">Loading rooms...</p>
+        </div>
+    </aside>
+
+    <div class="modal-center" id="createModal" hidden>
+        <form class="modal-card" id="createForm">
+            <h3>Create Watch Room</h3>
+            <div class="field">
+                <label for="createNick">Your Nickname</label>
+                <input type="text" id="createNick" maxlength="24" placeholder="Enter nickname" required>
+            </div>
+            <div class="field">
+                <label for="createPass">Password (Optional)</label>
+                <input type="password" id="createPass" maxlength="32" placeholder="Leave blank for open room">
+            </div>
+            <div class="modal-foot">
+                <button type="button" class="btn" id="cancelCreate">Cancel</button>
+                <button type="submit" class="btn primary">Start Room</button>
+            </div>
+        </form>
+    </div>
+
+    <div class="modal-center" id="joinModal" hidden>
+        <form class="modal-card" id="joinForm">
+            <h3 id="joinTitle">Join Room</h3>
+            <div class="field">
+                <label for="joinNick">Your Nickname</label>
+                <input type="text" id="joinNick" maxlength="24" placeholder="Enter nickname" required>
+            </div>
+            <div class="field" id="joinPassField" hidden>
+                <label for="joinPass">Room Password</label>
+                <input type="password" id="joinPass" maxlength="32" placeholder="Enter room password" required>
+            </div>
+            <p class="muted" id="joinError" style="color:#c5221f;font-size:13px" hidden></p>
+            <div class="modal-foot">
+                <button type="button" class="btn" id="cancelJoin">Cancel</button>
+                <button type="submit" class="btn primary">Join</button>
+            </div>
+        </form>
+    </div>
+
+    <div class="sheet" id="participantsSheet" aria-label="Participants">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head">
+            <strong id="sheetTitle">Participants (0)</strong>
+            <button type="button" class="icon-btn" id="closeSheet" aria-label="Close"><svg><use href="#close"/></svg></button>
+        </div>
+        <div class="sheet-list" id="participantsList"></div>
+    </div>
+
+    <div id="remoteAudios" hidden></div>
+
     {% if home %}
+        <div class="top-float">
+            <button type="button" class="icon-btn" id="openDrawer" aria-label="Rooms menu"><svg><use href="#menu"/></svg></button>
+        </div>
         <main class="home">
             {{ logo() }}
             {{ searchbar(true) }}
@@ -386,8 +584,21 @@ UI_TEMPLATE = """
         </main>
     {% else %}
         <header>
+            <button type="button" class="icon-btn" id="openDrawer" aria-label="Rooms menu"><svg><use href="#menu"/></svg></button>
             {{ logo() }}
             {{ searchbar(false) }}
+            <div class="header-room-actions" id="roomHeaderActions" hidden>
+                <button type="button" class="icon-btn" id="openParticipants" aria-label="Participants">
+                    <svg><use href="#users"/></svg>
+                    <span class="badge" id="memberBadge">1</span>
+                </button>
+                <button type="button" class="icon-btn" id="shareRoomBtn" aria-label="Share room">
+                    <svg><use href="#share"/></svg>
+                </button>
+                <button type="button" class="icon-btn danger" id="deleteRoomBtn" aria-label="Delete room" hidden>
+                    <svg><use href="#trash"/></svg>
+                </button>
+            </div>
         </header>
 
         <main>
@@ -399,42 +610,63 @@ UI_TEMPLATE = """
                 {% if data.stream_url %}
                     <div class="player" id="player">
                         {% if data.media_kind == 'audio' %}
-                            <div class="audio"><audio controls autoplay referrerpolicy="no-referrer" src="{{ data.stream_url }}"></audio></div>
+                            <div class="audio"><audio id="mediaEl" controls autoplay referrerpolicy="no-referrer" src="{{ data.stream_url }}"></audio></div>
                         {% else %}
-                            <video controls autoplay playsinline referrerpolicy="no-referrer" preload="metadata" poster="{{ data.thumbnail or '' }}" src="{{ data.stream_url }}"></video>
+                            <video id="mediaEl" controls autoplay playsinline referrerpolicy="no-referrer" preload="metadata" poster="{{ data.thumbnail or '' }}" src="{{ data.stream_url }}"></video>
                         {% endif %}
+                        <span class="sync-pill" id="syncPill" hidden>Synced</span>
                     </div>
-                    <h1>{{ data.title }}</h1>
+                    <h1 id="mediaTitle">{{ data.title }}</h1>
                     <div class="url" id="url" title="{{ data.stream_url }}">{{ data.stream_url }}</div>
-                    <div class="actions">
+                    <div class="actions" id="mediaActions">
                         {{ copybutton() }}
-                        <a class="btn primary" id="download" href="{{ data.stream_url }}" target="_blank" rel="noreferrer" download><svg><use href="#download"/></svg><span>Download</span></a>
+                        <button type="button" class="btn primary" id="openCreateRoom"><svg><use href="#users"/></svg><span>Create Room</span></button>
+                        <a class="btn" id="download" href="{{ data.stream_url }}" target="_blank" rel="noreferrer" download><svg><use href="#download"/></svg><span>Download</span></a>
                     </div>
                 {% else %}
                     <div class="player" id="player" hidden></div>
-                    <h1>{{ data.title }}</h1>
+                    <h1 id="mediaTitle">{{ data.title }}</h1>
                     {% if data.thumbnail %}<img src="{{ data.thumbnail }}" class="thumb" alt="" referrerpolicy="no-referrer">{% endif %}
-                    <div class="actions">{{ copybutton() }}</div>
-                {% endif %}
-
-                {% if data.verified_servers %}
-                    <h2>Servers ({{ data.verified_servers|length }})</h2>
-                    <div class="actions">
-                        {% for srv in data.verified_servers %}
-                            <a class="btn server{% if loop.first and data.stream_url %} active{% endif %}" data-url="{{ srv }}" href="/watch?url={{ srv | urlencode }}" title="{{ srv }}"><svg><use href="#play"/></svg><span>Server {{ loop.index }}</span></a>
-                        {% endfor %}
-                    </div>
-                    <p class="muted" id="status" role="status" style="margin-top:8px"></p>
-                {% endif %}
-
-                {% if data.other_links %}
-                    <h2>Page links</h2>
-                    <div class="grid">
-                        {% for link in data.other_links %}
-                            <a class="card" href="/watch?url={{ link.href | urlencode }}" title="{{ link.text }}"><svg><use href="#link"/></svg><span>{{ link.text }}</span></a>
-                        {% endfor %}
+                    <div class="actions" id="mediaActions">
+                        {{ copybutton() }}
+                        <button type="button" class="btn primary" id="openCreateRoom"><svg><use href="#users"/></svg><span>Create Room</span></button>
                     </div>
                 {% endif %}
+
+                <section class="chat-wrap" id="roomChatSection" hidden>
+                    <div class="chat-head">
+                        <strong id="roomBannerTitle">Watch Room</strong>
+                        <span class="muted" id="roleHint">Host controls video</span>
+                    </div>
+                    <div class="chat-messages" id="chatMessages"></div>
+                    <form class="chat-bar" id="chatForm">
+                        <button type="button" class="av-btn off" id="micBtn" aria-label="Toggle Mic" title="Mic Off"><svg><use href="#mic-off"/></svg></button>
+                        <button type="button" class="av-btn on" id="speakerBtn" aria-label="Toggle Speaker" title="Speaker On"><svg><use href="#speaker"/></svg></button>
+                        <input type="text" id="chatInput" placeholder="Message room..." autocomplete="off">
+                        <button type="submit" class="send-btn" aria-label="Send"><svg><use href="#send"/></svg></button>
+                    </form>
+                </section>
+
+                <div id="normalOptions">
+                    {% if data.verified_servers %}
+                        <h2>Servers ({{ data.verified_servers|length }})</h2>
+                        <div class="actions">
+                            {% for srv in data.verified_servers %}
+                                <a class="btn server{% if loop.first and data.stream_url %} active{% endif %}" data-url="{{ srv }}" href="/watch?url={{ srv | urlencode }}" title="{{ srv }}"><svg><use href="#play"/></svg><span>Server {{ loop.index }}</span></a>
+                            {% endfor %}
+                        </div>
+                        <p class="muted" id="status" role="status" style="margin-top:8px"></p>
+                    {% endif %}
+
+                    {% if data.other_links %}
+                        <h2>Page links</h2>
+                        <div class="grid">
+                            {% for link in data.other_links %}
+                                <a class="card" href="/watch?url={{ link.href | urlencode }}" title="{{ link.text }}"><svg><use href="#link"/></svg><span>{{ link.text }}</span></a>
+                            {% endfor %}
+                        </div>
+                    {% endif %}
+                </div>
             {% endif %}
 
             {% if results is not none %}
@@ -459,19 +691,51 @@ UI_TEMPLATE = """
     {% endif %}
 
     <script>
+        const PAGE_DATA = {{ data | tojson if data else 'null' }};
+        const INIT_ROOM = {{ room_info | tojson if room_info else 'null' }};
+
         const player = document.getElementById("player");
         const status = document.getElementById("status");
         const servers = document.querySelectorAll(".server");
         let latest = 0;
+        let hlsInstance = null;
+
+        function attachSource(media, src) {
+            if (!src || !(src.startsWith("http://") || src.startsWith("https://"))) return;
+            if (hlsInstance) {
+                hlsInstance.destroy();
+                hlsInstance = null;
+            }
+            if (src && src.includes(".m3u8") && window.Hls && Hls.isSupported()) {
+                hlsInstance = new Hls();
+                hlsInstance.loadSource(src);
+                hlsInstance.attachMedia(media);
+            } else {
+                media.src = src;
+            }
+        }
+
+        function getMediaEl() {
+            return document.getElementById("mediaEl");
+        }
+
+        (function initMedia() {
+            const m = getMediaEl();
+            if (m && PAGE_DATA && PAGE_DATA.stream_url) {
+                attachSource(m, PAGE_DATA.stream_url);
+                bindHostMediaEvents(m);
+            }
+        })();
 
         function play(data) {
             const audio = data.media_kind === "audio";
             const media = document.createElement(audio ? "audio" : "video");
+            media.id = "mediaEl";
             media.controls = true;
             media.autoplay = true;
             media.setAttribute("playsinline", "");
             media.setAttribute("referrerpolicy", "no-referrer");
-            media.src = data.stream_url;
+            attachSource(media, data.stream_url);
             if (audio) {
                 const box = document.createElement("div");
                 box.className = "audio";
@@ -480,12 +744,23 @@ UI_TEMPLATE = """
             } else {
                 player.replaceChildren(media);
             }
+            const pill = document.createElement("span");
+            pill.className = "sync-pill";
+            pill.id = "syncPill";
+            pill.hidden = !roomState.id;
+            pill.textContent = roomState.isHost ? "Hosting" : "Synced";
+            player.appendChild(pill);
             player.hidden = false;
             media.play().catch(() => {});
+            bindHostMediaEvents(media);
             const url = document.getElementById("url");
             const download = document.getElementById("download");
             if (url) url.textContent = url.title = data.stream_url;
             if (download) download.href = data.stream_url;
+            if (PAGE_DATA) {
+                PAGE_DATA.stream_url = data.stream_url;
+                PAGE_DATA.media_kind = data.media_kind;
+            }
         }
 
         const copy = document.getElementById("copy");
@@ -520,6 +795,7 @@ UI_TEMPLATE = """
         servers.forEach((button) => {
             button.addEventListener("click", async (event) => {
                 event.preventDefault();
+                if (roomState.id && !roomState.isHost) return;
                 const request = ++latest;
                 status.textContent = "Loading server...";
                 try {
@@ -530,11 +806,664 @@ UI_TEMPLATE = """
                     play(data);
                     servers.forEach((s) => s.classList.toggle("active", s === button));
                     status.textContent = "";
+                    if (roomState.id && roomState.isHost) {
+                        pushHostControl(true);
+                    }
                 } catch (e) {
                     if (request === latest) status.textContent = "This server did not load. Try another one.";
                 }
             });
         });
+
+        const backdrop = document.getElementById("backdrop");
+        const drawer = document.getElementById("drawer");
+        const openDrawerBtn = document.getElementById("openDrawer");
+        const closeDrawerBtn = document.getElementById("closeDrawer");
+        const roomSearch = document.getElementById("roomSearch");
+        const roomListEl = document.getElementById("roomList");
+
+        const createModal = document.getElementById("createModal");
+        const joinModal = document.getElementById("joinModal");
+        const participantsSheet = document.getElementById("participantsSheet");
+
+        let cachedRooms = [];
+        let pendingJoinRoom = null;
+
+        const roomState = {
+            id: null,
+            peerId: "",
+            token: "",
+            hostReady: false,
+            nick: localStorage.getItem("sb_nick") || "",
+            isHost: false,
+            lastMsgId: 0,
+            syncTimer: null,
+            micOn: false,
+            speakerOn: true,
+            localStream: null,
+            peers: {},
+            outboxSignals: [],
+            outboxMsgs: [],
+            lastStreamUrl: PAGE_DATA ? PAGE_DATA.stream_url : null,
+            applyingRemote: false
+        };
+
+        function closeAllOverlays() {
+            drawer.classList.remove("open");
+            participantsSheet.classList.remove("open");
+            createModal.hidden = true;
+            joinModal.hidden = true;
+            backdrop.hidden = true;
+        }
+
+        backdrop.addEventListener("click", closeAllOverlays);
+
+        function openDrawer() {
+            closeAllOverlays();
+            backdrop.hidden = false;
+            drawer.classList.add("open");
+            loadRooms();
+        }
+
+        if (openDrawerBtn) openDrawerBtn.addEventListener("click", openDrawer);
+        if (closeDrawerBtn) closeDrawerBtn.addEventListener("click", closeAllOverlays);
+
+        async function loadRooms() {
+            try {
+                const res = await fetch("/api/rooms");
+                const json = await res.json();
+                cachedRooms = json.rooms || [];
+                renderRoomList();
+            } catch (e) {
+                roomListEl.innerHTML = '<p class="muted" style="font-size:13px">Could not load rooms.</p>';
+            }
+        }
+
+        function renderRoomList() {
+            const q = (roomSearch.value || "").trim().toLowerCase();
+            const filtered = cachedRooms.filter((r) =>
+                r.title.toLowerCase().includes(q) || r.host_name.toLowerCase().includes(q)
+            );
+            if (!filtered.length) {
+                roomListEl.innerHTML = '<p class="muted" style="font-size:13px">No active rooms found.</p>';
+                return;
+            }
+            roomListEl.replaceChildren();
+            filtered.forEach((r) => {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "room-item";
+                btn.innerHTML = `
+                    <svg><use href="#play"/></svg>
+                    <div class="room-item-info">
+                        <div class="room-item-title">${escapeHtml(r.title)}</div>
+                        <div class="room-item-meta">
+                            <span>Host: ${escapeHtml(r.host_name)}</span>
+                            <span>• ${r.count} watching</span>
+                            ${r.has_password ? '<svg style="width:12px;height:12px"><use href="#lock"/></svg>' : ''}
+                        </div>
+                    </div>
+                `;
+                btn.addEventListener("click", () => {
+                    if (!PAGE_DATA) {
+                        window.location.href = "/watch?room=" + encodeURIComponent(r.id);
+                        return;
+                    }
+                    openJoinModal(r);
+                });
+                roomListEl.appendChild(btn);
+            });
+        }
+
+        roomSearch.addEventListener("input", renderRoomList);
+
+        function escapeHtml(str) {
+            return String(str || "").replace(/[&<>"']/g, (c) => ({
+                "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+            }[c]));
+        }
+
+        const openCreateBtn = document.getElementById("openCreateRoom");
+        const createForm = document.getElementById("createForm");
+        const cancelCreateBtn = document.getElementById("cancelCreate");
+
+        if (openCreateBtn) {
+            openCreateBtn.addEventListener("click", () => {
+                closeAllOverlays();
+                document.getElementById("createNick").value = roomState.nick;
+                document.getElementById("createPass").value = "";
+                backdrop.hidden = false;
+                createModal.hidden = false;
+                document.getElementById("createNick").focus();
+            });
+        }
+
+        if (cancelCreateBtn) cancelCreateBtn.addEventListener("click", closeAllOverlays);
+
+        if (createForm) {
+            createForm.addEventListener("submit", async (e) => {
+                e.preventDefault();
+                const nick = document.getElementById("createNick").value.trim();
+                const password = document.getElementById("createPass").value;
+                if (!nick) return;
+                roomState.nick = nick;
+                localStorage.setItem("sb_nick", nick);
+
+                const m = getMediaEl();
+                const res = await fetch("/api/rooms", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        title: PAGE_DATA ? PAGE_DATA.title : "Watch Room",
+                        page_url: PAGE_DATA ? PAGE_DATA.page_url : window.location.href,
+                        stream_url: PAGE_DATA ? PAGE_DATA.stream_url : null,
+                        media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video",
+                        thumbnail: PAGE_DATA ? PAGE_DATA.thumbnail : null,
+                        verified_servers: PAGE_DATA ? PAGE_DATA.verified_servers : [],
+                        host_name: nick,
+                        password: password,
+                        playing: m ? !m.paused : true,
+                        time: m ? m.currentTime : 0
+                    })
+                });
+                const data = await res.json();
+                if (res.ok) {
+                    closeAllOverlays();
+                    enterRoom(data, true);
+                }
+            });
+        }
+
+        const joinForm = document.getElementById("joinForm");
+        const cancelJoinBtn = document.getElementById("cancelJoin");
+
+        function openJoinModal(roomObj) {
+            closeAllOverlays();
+            pendingJoinRoom = roomObj;
+            document.getElementById("joinTitle").textContent = "Join: " + roomObj.title;
+            document.getElementById("joinNick").value = roomState.nick;
+            const passField = document.getElementById("joinPassField");
+            const passInput = document.getElementById("joinPass");
+            passInput.value = "";
+            passField.hidden = !roomObj.has_password;
+            passInput.required = !!roomObj.has_password;
+            const err = document.getElementById("joinError");
+            err.hidden = true;
+            backdrop.hidden = false;
+            joinModal.hidden = false;
+            document.getElementById("joinNick").focus();
+        }
+
+        if (cancelJoinBtn) cancelJoinBtn.addEventListener("click", closeAllOverlays);
+
+        function savedToken(id) {
+            try { return sessionStorage.getItem("sb_room_" + id) || ""; } catch (e) { return ""; }
+        }
+
+        async function joinRoom(id, name, password) {
+            try {
+                const res = await fetch("/api/rooms/" + encodeURIComponent(id) + "/join", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ token: savedToken(id), name, password })
+                });
+                const data = await res.json();
+                if (!res.ok) return data.error || "Failed to join room";
+                closeAllOverlays();
+                enterRoom(data, false);
+                return "";
+            } catch (e) {
+                return "Failed to join room";
+            }
+        }
+
+        if (joinForm) {
+            joinForm.addEventListener("submit", async (e) => {
+                e.preventDefault();
+                if (!pendingJoinRoom) return;
+                const nick = document.getElementById("joinNick").value.trim();
+                if (!nick) return;
+                roomState.nick = nick;
+                localStorage.setItem("sb_nick", nick);
+                const message = await joinRoom(pendingJoinRoom.id, nick, document.getElementById("joinPass").value);
+                const err = document.getElementById("joinError");
+                err.textContent = message;
+                err.hidden = !message;
+            });
+        }
+
+        function restorePlayback(state) {
+            if (!state.stream_url) {
+                roomState.hostReady = true;
+                return;
+            }
+            const start = performance.now();
+            roomState.lastStreamUrl = state.stream_url;
+            play({ stream_url: state.stream_url, media_kind: state.media_kind });
+            const m = getMediaEl();
+            m.addEventListener("loadedmetadata", () => {
+                const passed = state.playing ? state.age + (performance.now() - start) / 1000 : 0;
+                m.currentTime = state.time + passed;
+                if (!state.playing) m.pause();
+                roomState.hostReady = true;
+            }, { once: true });
+        }
+
+        function enterRoom(data, created) {
+            const room = data.room;
+            const isHost = data.is_host;
+            roomState.token = data.token;
+            roomState.peerId = data.peer_id;
+            roomState.hostReady = created;
+            try { sessionStorage.setItem("sb_room_" + room.id, data.token); } catch (e) {}
+            roomState.id = room.id;
+            roomState.isHost = isHost;
+            roomState.lastMsgId = 0;
+
+            const urlObj = new URL(window.location.href);
+            urlObj.searchParams.set("room", room.id);
+            history.replaceState(null, "", urlObj.toString());
+
+            document.getElementById("roomHeaderActions").hidden = false;
+            document.getElementById("deleteRoomBtn").hidden = !isHost;
+            const normalOpts = document.getElementById("normalOptions");
+            if (normalOpts) normalOpts.hidden = true;
+            const mediaActs = document.getElementById("mediaActions");
+            if (mediaActs) mediaActs.hidden = true;
+            const chatSec = document.getElementById("roomChatSection");
+            if (chatSec) chatSec.hidden = false;
+
+            document.getElementById("roomBannerTitle").textContent = room.title;
+            document.getElementById("roleHint").textContent = isHost ? "You are Host" : "Host controls playback";
+
+            const pill = document.getElementById("syncPill");
+            if (pill) {
+                pill.hidden = false;
+                pill.textContent = isHost ? "Hosting" : "Synced";
+            }
+
+            if (!created) restorePlayback(room.state);
+
+            updateMembersUI(room.members || {});
+            renderMessages(room.messages || []);
+
+            if (roomState.syncTimer) clearInterval(roomState.syncTimer);
+            roomState.syncTimer = setInterval(syncRoomTick, 1500);
+            syncRoomTick();
+        }
+
+        function exitRoomLocal(alertMsg) {
+            if (roomState.syncTimer) clearInterval(roomState.syncTimer);
+            roomState.id = null;
+            roomState.isHost = false;
+            Object.values(roomState.peers).forEach((pc) => pc.close());
+            roomState.peers = {};
+            document.getElementById("remoteAudios").replaceChildren();
+
+            if (roomState.localStream) {
+                roomState.localStream.getTracks().forEach((t) => t.stop());
+                roomState.localStream = null;
+            }
+            roomState.micOn = false;
+            updateAvButtons();
+
+            const urlObj = new URL(window.location.href);
+            urlObj.searchParams.delete("room");
+            history.replaceState(null, "", urlObj.toString());
+
+            document.getElementById("roomHeaderActions").hidden = true;
+            const normalOpts = document.getElementById("normalOptions");
+            if (normalOpts) normalOpts.hidden = false;
+            const mediaActs = document.getElementById("mediaActions");
+            if (mediaActs) mediaActs.hidden = false;
+            const chatSec = document.getElementById("roomChatSection");
+            if (chatSec) chatSec.hidden = true;
+            const pill = document.getElementById("syncPill");
+            if (pill) pill.hidden = true;
+
+            if (alertMsg) alert(alertMsg);
+            if (INIT_ROOM) window.location.href = "/";
+        }
+
+        function bindHostMediaEvents(media) {
+            if (!media) return;
+            ["play", "pause", "seeked"].forEach((evt) => {
+                media.addEventListener(evt, () => {
+                    if (roomState.id && roomState.isHost && !roomState.applyingRemote) {
+                        pushHostControl(true);
+                    }
+                });
+            });
+            media.addEventListener("seeking", () => {
+                if (roomState.id && !roomState.isHost && !roomState.applyingRemote) {
+                    syncRoomTick();
+                }
+            });
+        }
+
+        function pushHostControl(force) {
+            if (!roomState.id || !roomState.isHost || !roomState.hostReady) return;
+            const m = getMediaEl();
+            fetch("/api/rooms/" + encodeURIComponent(roomState.id) + "/sync", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    token: roomState.token,
+                    name: roomState.nick,
+                    mic: roomState.micOn,
+                    last_msg_id: roomState.lastMsgId,
+                    host_state: force ? {
+                        playing: m ? !m.paused : true,
+                        time: m ? m.currentTime : 0,
+                        stream_url: PAGE_DATA ? PAGE_DATA.stream_url : null,
+                        media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video"
+                    } : null
+                })
+            }).catch(() => {});
+        }
+
+        async function syncRoomTick() {
+            if (!roomState.id) return;
+            const m = getMediaEl();
+            const msgsToSend = roomState.outboxMsgs.splice(0);
+            const sigsToSend = roomState.outboxSignals.splice(0);
+
+            try {
+                const res = await fetch("/api/rooms/" + encodeURIComponent(roomState.id) + "/sync", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        token: roomState.token,
+                        name: roomState.nick,
+                        mic: roomState.micOn,
+                        last_msg_id: roomState.lastMsgId,
+                        messages: msgsToSend,
+                        signals: sigsToSend,
+                        host_state: roomState.isHost && roomState.hostReady ? {
+                            playing: m ? !m.paused : true,
+                            time: m ? m.currentTime : 0,
+                            stream_url: PAGE_DATA ? PAGE_DATA.stream_url : null,
+                            media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video"
+                        } : null
+                    })
+                });
+                const data = await res.json();
+                if (data.deleted || res.status === 404) {
+                    exitRoomLocal("Room was closed by the host.");
+                    return;
+                }
+                if (!res.ok) return;
+
+                updateMembersUI(data.members || {});
+                renderMessages(data.messages || []);
+                await handleIncomingSignals(data.signals || []);
+
+                if (!roomState.isHost && data.state) {
+                    applyRemotePlayback(data.state);
+                }
+            } catch (e) {}
+        }
+
+        function applyRemotePlayback(state) {
+            if (state.stream_url && state.stream_url !== roomState.lastStreamUrl) {
+                roomState.lastStreamUrl = state.stream_url;
+                play({ stream_url: state.stream_url, media_kind: state.media_kind || "video" });
+            }
+            const m = getMediaEl();
+            if (!m) return;
+
+            roomState.applyingRemote = true;
+            const elapsed = state.playing ? Math.max(0, state.age || 0) : 0;
+            const targetTime = (state.time || 0) + elapsed;
+
+            if (Math.abs((m.currentTime || 0) - targetTime) > 1.4 && isFinite(targetTime)) {
+                try { m.currentTime = targetTime; } catch (e) {}
+            }
+            if (state.playing && m.paused) {
+                m.play().catch(() => {});
+            } else if (!state.playing && !m.paused) {
+                m.pause();
+            }
+            setTimeout(() => { roomState.applyingRemote = false; }, 250);
+        }
+
+        function updateMembersUI(members) {
+            const entries = Object.entries(members);
+            document.getElementById("memberBadge").textContent = entries.length;
+            document.getElementById("sheetTitle").textContent = "Participants (" + entries.length + ")";
+
+            const list = document.getElementById("participantsList");
+            list.replaceChildren();
+            entries.forEach(([pid, info]) => {
+                const row = document.createElement("div");
+                row.className = "member-row";
+                const isHostMember = info.is_host;
+                row.innerHTML = `
+                    <span>${escapeHtml(info.name)} ${pid === roomState.peerId ? "(You)" : ""}</span>
+                    <div class="member-tags">
+                        ${info.mic ? '<span>Mic On</span>' : '<span>Muted</span>'}
+                        ${isHostMember ? '<span class="tag-host">Host</span>' : ''}
+                    </div>
+                `;
+                list.appendChild(row);
+
+                if (pid !== roomState.peerId && !roomState.peers[pid] && roomState.peerId < pid) {
+                    createPeerConnection(pid, true);
+                }
+            });
+
+            Object.keys(roomState.peers).forEach((pid) => {
+                if (!members[pid]) {
+                    roomState.peers[pid].close();
+                    delete roomState.peers[pid];
+                    const a = document.getElementById("audio_" + pid);
+                    if (a) a.remove();
+                }
+            });
+        }
+
+        function renderMessages(msgs) {
+            if (!msgs.length) return;
+            const box = document.getElementById("chatMessages");
+            msgs.forEach((m) => {
+                if (m.id <= roomState.lastMsgId) return;
+                roomState.lastMsgId = m.id;
+                const div = document.createElement("div");
+                if (m.system) {
+                    div.className = "msg sys";
+                    div.textContent = m.text;
+                } else {
+                    div.className = "msg" + (m.peer_id === roomState.peerId ? " me" : "");
+                    div.innerHTML = `<b>${escapeHtml(m.name)}</b>${escapeHtml(m.text)}`;
+                }
+                box.appendChild(div);
+            });
+            box.scrollTop = box.scrollHeight;
+        }
+
+        const chatForm = document.getElementById("chatForm");
+        if (chatForm) {
+            chatForm.addEventListener("submit", (e) => {
+                e.preventDefault();
+                const input = document.getElementById("chatInput");
+                const text = input.value.trim();
+                if (!text || !roomState.id) return;
+                input.value = "";
+                roomState.outboxMsgs.push(text);
+                syncRoomTick();
+            });
+        }
+
+        const micBtn = document.getElementById("micBtn");
+        const speakerBtn = document.getElementById("speakerBtn");
+
+        function updateAvButtons() {
+            if (!micBtn || !speakerBtn) return;
+            micBtn.className = "av-btn " + (roomState.micOn ? "on" : "off");
+            micBtn.innerHTML = `<svg><use href="#${roomState.micOn ? "mic" : "mic-off"}"/></svg>`;
+            speakerBtn.className = "av-btn " + (roomState.speakerOn ? "on" : "off");
+            speakerBtn.innerHTML = `<svg><use href="#${roomState.speakerOn ? "speaker" : "speaker-off"}"/></svg>`;
+            document.querySelectorAll("#remoteAudios audio").forEach((a) => {
+                a.muted = !roomState.speakerOn;
+                a.play().catch(() => {});
+            });
+        }
+
+        if (micBtn) {
+            micBtn.addEventListener("click", async () => {
+                if (!roomState.micOn) {
+                    try {
+                        if (!roomState.localStream) {
+                            roomState.localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                            Object.values(roomState.peers).forEach(sendMic);
+                        }
+                        roomState.localStream.getAudioTracks().forEach((t) => (t.enabled = true));
+                        roomState.micOn = true;
+                    } catch (e) {
+                        alert("Microphone permission denied or unavailable.");
+                        return;
+                    }
+                } else {
+                    if (roomState.localStream) {
+                        roomState.localStream.getAudioTracks().forEach((t) => (t.enabled = false));
+                    }
+                    roomState.micOn = false;
+                }
+                updateAvButtons();
+                syncRoomTick();
+            });
+        }
+
+        if (speakerBtn) {
+            speakerBtn.addEventListener("click", () => {
+                roomState.speakerOn = !roomState.speakerOn;
+                updateAvButtons();
+            });
+        }
+
+        function sendMic(pc) {
+            const track = roomState.localStream && roomState.localStream.getAudioTracks()[0];
+            if (pc.audioSender && track) pc.audioSender.replaceTrack(track).catch(() => {});
+        }
+
+        function createPeerConnection(remoteId, initiator) {
+            if (roomState.peers[remoteId]) return roomState.peers[remoteId];
+            const pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+            roomState.peers[remoteId] = pc;
+            pc.queued = [];
+
+            pc.onicecandidate = (e) => {
+                if (e.candidate) roomState.outboxSignals.push({ to: remoteId, type: "ice", candidate: e.candidate });
+            };
+
+            pc.ontrack = (e) => {
+                let audio = document.getElementById("audio_" + remoteId);
+                if (!audio) {
+                    audio = document.createElement("audio");
+                    audio.id = "audio_" + remoteId;
+                    audio.autoplay = true;
+                    document.getElementById("remoteAudios").appendChild(audio);
+                }
+                audio.srcObject = new MediaStream([e.track]);
+                audio.muted = !roomState.speakerOn;
+                audio.play().catch(() => {});
+            };
+
+            if (initiator) {
+                pc.audioSender = pc.addTransceiver("audio", { direction: "sendrecv" }).sender;
+                sendMic(pc);
+                pc.createOffer()
+                    .then((offer) => pc.setLocalDescription(offer))
+                    .then(() => roomState.outboxSignals.push({ to: remoteId, type: "offer", sdp: pc.localDescription }))
+                    .catch(() => {});
+            }
+            return pc;
+        }
+
+        async function handleIncomingSignals(signals) {
+            for (const sig of signals) {
+                const pc = createPeerConnection(sig.from, false);
+                try {
+                    if (sig.type === "ice") {
+                        if (pc.remoteDescription) await pc.addIceCandidate(sig.candidate);
+                        else pc.queued.push(sig.candidate);
+                        continue;
+                    }
+                    await pc.setRemoteDescription(sig.sdp);
+                    if (sig.type === "offer") {
+                        const transceiver = pc.getTransceivers()[0];
+                        transceiver.direction = "sendrecv";
+                        pc.audioSender = transceiver.sender;
+                        sendMic(pc);
+                        await pc.setLocalDescription(await pc.createAnswer());
+                        roomState.outboxSignals.push({ to: sig.from, type: "answer", sdp: pc.localDescription });
+                    }
+                    for (const candidate of pc.queued.splice(0)) await pc.addIceCandidate(candidate);
+                } catch (e) {}
+            }
+        }
+
+        const openParticipantsBtn = document.getElementById("openParticipants");
+        const closeSheetBtn = document.getElementById("closeSheet");
+        const shareRoomBtn = document.getElementById("shareRoomBtn");
+        const deleteRoomBtn = document.getElementById("deleteRoomBtn");
+
+        if (openParticipantsBtn) {
+            openParticipantsBtn.addEventListener("click", () => {
+                closeAllOverlays();
+                backdrop.hidden = false;
+                participantsSheet.classList.add("open");
+            });
+        }
+        if (closeSheetBtn) closeSheetBtn.addEventListener("click", closeAllOverlays);
+
+        if (shareRoomBtn) {
+            shareRoomBtn.addEventListener("click", async () => {
+                const shareUrl = window.location.origin + "/watch?room=" + encodeURIComponent(roomState.id);
+                if (navigator.share) {
+                    try {
+                        await navigator.share({ title: document.title, url: shareUrl });
+                        return;
+                    } catch (e) {}
+                }
+                try {
+                    await navigator.clipboard.writeText(shareUrl);
+                    alert("Room link copied!");
+                } catch (e) {
+                    prompt("Share this room link:", shareUrl);
+                }
+            });
+        }
+
+        if (deleteRoomBtn) {
+            deleteRoomBtn.addEventListener("click", async () => {
+                if (!roomState.id || !roomState.isHost) return;
+                if (!confirm("Delete this room for everyone?")) return;
+                await fetch("/api/rooms/" + encodeURIComponent(roomState.id), {
+                    method: "DELETE",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ token: roomState.token })
+                });
+                exitRoomLocal();
+            });
+        }
+
+        window.addEventListener("beforeunload", () => {
+            if (roomState.id) {
+                navigator.sendBeacon(
+                    "/api/rooms/" + encodeURIComponent(roomState.id) + "/leave",
+                    new Blob([JSON.stringify({ token: roomState.token })], { type: "application/json" })
+                );
+            }
+        });
+
+        if (INIT_ROOM) {
+            if (savedToken(INIT_ROOM.id)) {
+                joinRoom(INIT_ROOM.id, roomState.nick, "").then((error) => error && openJoinModal(INIT_ROOM));
+            } else {
+                openJoinModal(INIT_ROOM);
+            }
+        }
     </script>
 </body>
 </html>
@@ -547,6 +1476,7 @@ def render_page(**context):
         "query": "",
         "results": None,
         "data": None,
+        "room_info": None,
         "error": None,
     }
     values.update(context)
@@ -611,6 +1541,29 @@ def stream():
 
 @app.route("/watch")
 def watch(direct_url=None):
+    room_id = request.args.get("room", "").strip()
+    if room_id:
+        with ROOMS_LOCK:
+            cleanup_rooms()
+            room = ROOMS.get(room_id)
+            if not room:
+                return render_page(error="This watch room has ended or does not exist."), 404
+            room_info = {
+                "id": room["id"],
+                "title": room["title"],
+                "has_password": bool(room["password"]),
+            }
+            data = {
+                "page_url": "",
+                "media_kind": "video",
+                "stream_url": None,
+                "title": room["title"],
+                "thumbnail": None,
+                "verified_servers": [],
+                "other_links": [],
+            }
+        return render_page(data=data, room_info=room_info)
+
     target_url = direct_url or request.args.get("url", "").strip()
     if not target_url.startswith(("http://", "https://")):
         return render_page(error="Enter a valid http or https URL."), 400
@@ -619,6 +1572,217 @@ def watch(direct_url=None):
         return render_page(data=resolve_page_or_media(target_url))
     except Exception as e:
         return render_page(error=f"Could not load this page: {e}")
+
+
+def text_of(value, limit, default=""):
+    return clean_text(str(value or ""))[:limit] or default
+
+
+def number(value):
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return result if 0 <= result < 1e7 else 0.0
+
+
+def make_state(data, old, now):
+    url = data.get("stream_url")
+    return {
+        "playing": bool(data.get("playing", True)),
+        "time": number(data.get("time")),
+        "updated_at": now,
+        "stream_url": url if is_web_url(url) else old.get("stream_url"),
+        "media_kind": "audio" if data.get("media_kind") == "audio" else "video",
+    }
+
+
+def live_state(room):
+    return dict(room["state"], age=time.time() - room["state"]["updated_at"])
+
+
+def add_message(room, **fields):
+    room["msg_seq"] += 1
+    room["messages"].append({"id": room["msg_seq"], **fields})
+    room["messages"] = room["messages"][-80:]
+
+
+def find_user(room, body):
+    token = str(body.get("token") or "").encode()
+    for key, user in room["users"].items():
+        if hmac.compare_digest(key.encode(), token):
+            return user
+    return None
+
+
+def touch(room, user, mic=False):
+    room["last_active"] = time.time()
+    room["members"][user["pid"]] = {
+        "name": user["name"],
+        "is_host": user["host"],
+        "mic": mic,
+        "last_seen": time.time(),
+    }
+
+
+def entry(room, token):
+    user = room["users"][token]
+    return jsonify(
+        token=token,
+        peer_id=user["pid"],
+        is_host=user["host"],
+        room={
+            "id": room["id"],
+            "title": room["title"],
+            "state": live_state(room),
+            "members": room["members"],
+            "messages": room["messages"],
+        },
+    )
+
+
+@app.route("/api/rooms", methods=["GET"])
+def api_list_rooms():
+    with ROOMS_LOCK:
+        cleanup_rooms()
+        items = [
+            {
+                "id": r["id"],
+                "title": r["title"],
+                "host_name": r["host_name"],
+                "count": len(r["members"]),
+                "has_password": bool(r["password"]),
+            }
+            for r in ROOMS.values()
+        ]
+    return jsonify(rooms=items)
+
+
+@app.route("/api/rooms", methods=["POST"])
+def api_create_room():
+    body = request.get_json(silent=True) or {}
+    name = text_of(body.get("host_name"), 24, "Host")
+    token = uuid.uuid4().hex
+    now = time.time()
+    room = {
+        "id": uuid.uuid4().hex[:12],
+        "title": text_of(body.get("title"), 120, "Watch Room"),
+        "password": str(body.get("password") or "").strip()[:32],
+        "host_name": name,
+        "created_at": now,
+        "last_active": now,
+        "state": make_state(body, {}, now),
+        "users": {token: {"pid": uuid.uuid4().hex[:10], "name": name, "host": True}},
+        "members": {},
+        "msg_seq": 0,
+        "messages": [],
+        "signals": {},
+        "fails": [],
+    }
+    touch(room, room["users"][token])
+    add_message(room, system=True, text=f"{name} created the room")
+    with ROOMS_LOCK:
+        cleanup_rooms()
+        if len(ROOMS) >= 100:
+            return jsonify(error="Too many rooms"), 429
+        ROOMS[room["id"]] = room
+        return entry(room, token)
+
+
+@app.route("/api/rooms/<room_id>/join", methods=["POST"])
+def api_join_room(room_id):
+    body = request.get_json(silent=True) or {}
+    with ROOMS_LOCK:
+        cleanup_rooms()
+        room = ROOMS.get(room_id)
+        if not room:
+            return jsonify(error="Room not found or ended"), 404
+        user = find_user(room, body)
+        if user:
+            token = str(body["token"])
+            room["members"].pop(user["pid"], None)
+            user["pid"] = uuid.uuid4().hex[:10]
+        else:
+            now = time.time()
+            room["fails"] = [t for t in room["fails"] if now - t < 60]
+            if len(room["fails"]) >= 10 or len(room["users"]) >= 200:
+                return jsonify(error="Try again later"), 429
+            password = str(body.get("password") or "").strip()
+            if room["password"] and not hmac.compare_digest(
+                room["password"].encode(), password.encode()
+            ):
+                room["fails"].append(now)
+                return jsonify(error="Wrong room password"), 403
+            token = uuid.uuid4().hex
+            user = {"pid": uuid.uuid4().hex[:10], "name": "Guest", "host": False}
+            room["users"][token] = user
+        user["name"] = text_of(body.get("name"), 24, user["name"])
+        touch(room, user)
+        add_message(room, system=True, text=f"{user['name']} joined")
+        return entry(room, token)
+
+
+@app.route("/api/rooms/<room_id>/sync", methods=["POST"])
+def api_sync_room(room_id):
+    body = request.get_json(silent=True) or {}
+    with ROOMS_LOCK:
+        cleanup_rooms()
+        room = ROOMS.get(room_id)
+        if not room:
+            return jsonify(deleted=True), 404
+        user = find_user(room, body)
+        if not user:
+            return jsonify(error="Not allowed"), 403
+        touch(room, user, bool(body.get("mic")))
+        pid = user["pid"]
+
+        host_state = body.get("host_state")
+        if user["host"] and isinstance(host_state, dict):
+            room["state"] = make_state(host_state, room["state"], time.time())
+
+        for text in list(body.get("messages") or [])[:5]:
+            message = text_of(text, 400)
+            if message:
+                add_message(room, peer_id=pid, name=user["name"], text=message)
+
+        for sig in list(body.get("signals") or [])[:40]:
+            if isinstance(sig, dict) and sig.get("to") in room["members"]:
+                queue = room["signals"].setdefault(sig["to"], [])
+                queue.append(dict(sig, **{"from": pid}))
+                del queue[:-60]
+
+        last = int(number(body.get("last_msg_id")))
+        return jsonify(
+            state=live_state(room),
+            members=room["members"],
+            messages=[m for m in room["messages"] if m["id"] > last],
+            signals=room["signals"].pop(pid, []),
+        )
+
+
+@app.route("/api/rooms/<room_id>/leave", methods=["POST"])
+def api_leave_room(room_id):
+    body = request.get_json(silent=True) or {}
+    with ROOMS_LOCK:
+        room = ROOMS.get(room_id)
+        user = find_user(room, body) if room else None
+        if user and room["members"].pop(user["pid"], None):
+            add_message(room, system=True, text=f"{user['name']} left")
+    return jsonify(ok=True)
+
+
+@app.route("/api/rooms/<room_id>", methods=["DELETE"])
+def api_delete_room(room_id):
+    body = request.get_json(silent=True) or {}
+    with ROOMS_LOCK:
+        room = ROOMS.get(room_id)
+        if not room:
+            return jsonify(ok=True)
+        user = find_user(room, body)
+        if not user or not user["host"]:
+            return jsonify(error="Only host can delete room"), 403
+        ROOMS.pop(room_id, None)
+    return jsonify(ok=True)
 
 
 if __name__ == "__main__":
