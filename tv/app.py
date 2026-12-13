@@ -57,9 +57,14 @@ def is_web_url(url):
 
 
 def is_public_url(url):
+    if not is_web_url(url):
+        return False
+    hostname = urlparse(url).hostname
+    if not hostname:
+        return False
     try:
-        infos = socket.getaddrinfo(urlparse(url).hostname, None)
-        return is_web_url(url) and all(
+        infos = socket.getaddrinfo(hostname, None)
+        return bool(infos) and all(
             ipaddress.ip_address(i[4][0].split("%")[0]).is_global for i in infos
         )
     except (OSError, ValueError, TypeError):
@@ -76,6 +81,20 @@ def safe_get(session, url, **kwargs):
         url = urljoin(url, resp.headers["Location"])
         resp.close()
     raise ValueError("Too many redirects")
+
+
+def read_html(resp, max_bytes=524288):
+    chunks = []
+    total = 0
+    for chunk in resp.iter_content(chunk_size=16384):
+        if not chunk:
+            continue
+        chunks.append(chunk)
+        total += len(chunk)
+        if total >= max_bytes:
+            break
+    raw = b"".join(chunks)[:max_bytes]
+    return raw.decode(resp.encoding or "utf-8", errors="replace")
 
 
 def fetch_sitemap(sitemap_url):
@@ -159,7 +178,7 @@ def page_card(url):
             resp = safe_get(requests, url, headers=HEADERS, timeout=8, stream=True)
             try:
                 if "text/html" in resp.headers.get("Content-Type", "").lower():
-                    soup = BeautifulSoup(resp.text, "html.parser")
+                    soup = BeautifulSoup(read_html(resp, 262144), "html.parser")
                     if resp.ok and soup.title and soup.title.string:
                         name = clean_text(soup.title.string)
                         if name:
@@ -178,8 +197,9 @@ def home_videos():
             for u in parse_sitemap(SITEMAP_URL)
             if urlparse(u).path.strip("/") and not SKIP_PAGES.search(u)
         ][:4]
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            HOME_CACHE.extend(pool.map(page_card, pages))
+        if pages:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                HOME_CACHE.extend(pool.map(page_card, pages))
     return HOME_CACHE
 
 
@@ -261,7 +281,7 @@ def resolve_page_or_media(target_url):
                 "other_links": [],
             }
 
-        html = resp.text
+        html = read_html(resp, 1048576)
     finally:
         resp.close()
 
@@ -328,6 +348,25 @@ def resolve_page_or_media(target_url):
     }
 
 
+def ensure_host(room):
+    active_pids = set(room["members"].keys())
+    if any(
+        u["host"] and u["pid"] in active_pids for u in room["users"].values()
+    ):
+        return True
+    for u in room["users"].values():
+        u["host"] = False
+    for pid, member in room["members"].items():
+        for u in room["users"].values():
+            if u["pid"] == pid:
+                u["host"] = True
+                member["is_host"] = True
+                room["host_name"] = u["name"]
+                add_message(room, system=True, text=f"{u['name']} is now the host")
+                return True
+    return False
+
+
 def cleanup_rooms():
     now = time.time()
     stale = []
@@ -338,9 +377,12 @@ def cleanup_rooms():
             if now - m["last_seen"] < 25
         }
         room["members"] = active_members
-        if now - room["created_at"] > ROOM_TTL or (
-            not active_members and now - room["last_active"] > 600
-        ):
+        if not active_members:
+            if now - room["last_active"] > 30:
+                stale.append(rid)
+            continue
+        ensure_host(room)
+        if now - room["created_at"] > ROOM_TTL:
             stale.append(rid)
     for rid in stale:
         ROOMS.pop(rid, None)
@@ -1234,7 +1276,11 @@ UI_TEMPLATE = """
                     exitRoomLocal("Room was closed by the host.");
                     return;
                 }
-                if (!res.ok) return;
+                if (!res.ok) {
+                    roomState.outboxMsgs.unshift(...msgsToSend);
+                    roomState.outboxSignals.unshift(...sigsToSend);
+                    return;
+                }
 
                 updateMembersUI(data.members || {});
                 renderMessages(data.messages || []);
@@ -1243,7 +1289,10 @@ UI_TEMPLATE = """
                 if (!roomState.isHost && data.state) {
                     applyRemotePlayback(data.state);
                 }
-            } catch (e) {}
+            } catch (e) {
+                roomState.outboxMsgs.unshift(...msgsToSend);
+                roomState.outboxSignals.unshift(...sigsToSend);
+            }
         }
 
         function applyRemotePlayback(state) {
@@ -1258,10 +1307,10 @@ UI_TEMPLATE = """
             const elapsed = state.playing ? Math.max(0, state.age || 0) : 0;
             const targetTime = (state.time || 0) + elapsed;
 
-            if (Math.abs((m.currentTime || 0) - targetTime) > 1.4 && isFinite(targetTime)) {
+            if (m.readyState >= 2 && Math.abs((m.currentTime || 0) - targetTime) > 1.4 && isFinite(targetTime)) {
                 try { m.currentTime = targetTime; } catch (e) {}
             }
-            if (state.playing && m.paused) {
+            if (state.playing && m.paused && m.readyState >= 2) {
                 m.play().catch(showTapToPlay);
             } else if (!state.playing && !m.paused) {
                 m.pause();
@@ -1283,6 +1332,15 @@ UI_TEMPLATE = """
 
         function updateMembersUI(members) {
             const entries = Object.entries(members);
+            const me = members[roomState.peerId];
+            if (me && me.is_host && !roomState.isHost) {
+                roomState.isHost = true;
+                roomState.hostReady = true;
+                document.getElementById("deleteRoomBtn").hidden = false;
+                const pill = document.getElementById("syncPill");
+                if (pill) pill.textContent = "Hosting";
+            }
+
             document.getElementById("memberBadge").textContent = entries.length;
             document.getElementById("sheetTitle").textContent = "Participants (" + entries.length + ")";
 
@@ -1867,7 +1925,10 @@ def api_leave_room(room_id):
         room = ROOMS.get(room_id)
         user = find_user(room, body) if room else None
         if user and room["members"].pop(user["pid"], None):
+            room["signals"].pop(user["pid"], None)
             add_message(room, system=True, text=f"{user['name']} left")
+            if not ensure_host(room):
+                ROOMS.pop(room_id, None)
     return jsonify(ok=True)
 
 
