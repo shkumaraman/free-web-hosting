@@ -1,4 +1,4 @@
-import os, re, io, json, socket, hashlib, hmac, base64, threading, mimetypes, ipaddress, html, zipfile, posixpath, sqlite3, secrets
+import os, re, io, json, socket, errno, hashlib, hmac, base64, threading, mimetypes, ipaddress, html, zipfile, posixpath, sqlite3, secrets
 import urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote, quote
@@ -22,6 +22,14 @@ DH_P = int(
 )
 DH_G = 2
 DH_Q = (DH_P - 1) // 2
+
+
+class NodeCertificateError(Exception):
+    pass
+
+
+class RedirectLoopError(Exception):
+    pass
 
 
 def get_db():
@@ -91,14 +99,28 @@ def find_parent_in_db(conn, domain):
 
 
 def find_site(conn, host):
-    row = fetch_row(conn, host)
-    if row:
-        return host, row
-    for r in conn.execute("SELECT * FROM domains"):
-        dns = json.loads(r["dns_json"] or "{}")
-        if host and dns.get("cname") == host:
-            return r["domain"], r
-    return None, None
+    visited = set()
+    cur = host
+    all_rows = None
+    for _ in range(8):
+        if cur in visited:
+            raise RedirectLoopError("CNAME redirect loop detected")
+        visited.add(cur)
+        row = fetch_row(conn, cur)
+        if row:
+            return cur, row
+        if all_rows is None:
+            all_rows = conn.execute("SELECT * FROM domains").fetchall()
+        next_target = None
+        for r in all_rows:
+            dns = json.loads(r["dns_json"] or "{}")
+            if cur and dns.get("cname") == cur:
+                next_target = r["domain"]
+                break
+        if not next_target:
+            return None, None
+        cur = next_target
+    raise RedirectLoopError("Maximum CNAME resolution depth exceeded")
 
 
 def guess_mime(name):
@@ -110,11 +132,17 @@ def guess_mime(name):
 
 
 def clean_subpath(raw_sub):
-    sub = unquote(raw_sub).lstrip("/")
+    decoded = unquote(raw_sub)
+    if "\x00" in decoded:
+        raise PermissionError("Invalid null byte in path")
+    sub = decoded.lstrip("/")
     if not sub or sub.endswith("/"):
         sub += "index.html"
-    norm = posixpath.normpath("/" + sub).lstrip("/")
-    if norm.startswith("..") or norm == ".":
+    parts = [p for p in sub.split("/") if p and p != "."]
+    if any(p == ".." or p.startswith(".") for p in parts):
+        raise PermissionError("Access to hidden or parent paths is forbidden")
+    norm = posixpath.normpath("/" + "/".join(parts)).lstrip("/")
+    if not norm or norm == "." or norm.startswith(".."):
         return "index.html"
     return norm
 
@@ -201,7 +229,7 @@ def recv_exact(sock, size):
     while len(buf) < size:
         chunk = sock.recv(min(65536, size - len(buf)))
         if not chunk:
-            raise ConnectionError("Connection closed")
+            raise ConnectionResetError("Connection closed prematurely")
         buf.extend(chunk)
     return bytes(buf)
 
@@ -210,7 +238,9 @@ def fetch_node(dns, domain, path):
     ip = ipaddress.IPv6Address(dns["aaaa"])
     if not ip.is_global or ip.ipv4_mapped:
         raise ValueError("Only global IPv6 addresses are allowed")
-    pub_hex = dns["pub_key"]
+    pub_hex = dns.get("pub_key", "")
+    if not pub_hex:
+        raise NodeCertificateError("Missing node public key")
     eph_priv = secrets.randbelow(DH_Q - 2) + 2
     eph_pub = pow(DH_G, eph_priv, DH_P)
     client_nonce = os.urandom(16)
@@ -223,15 +253,15 @@ def fetch_node(dns, domain, path):
 
         hs_len = int.from_bytes(recv_exact(s, 4), "big")
         if not 64 <= hs_len <= 16384:
-            raise ValueError("Invalid handshake size")
+            raise NodeCertificateError("Invalid handshake packet")
         hs = json.loads(recv_exact(s, hs_len))
         srv_eph = int(hs["eph_pub"], 16)
         if not (2 <= srv_eph <= DH_P - 2) or pow(srv_eph, DH_Q, DH_P) != 1:
-            raise ValueError("Invalid server ephemeral key")
+            raise NodeCertificateError("Invalid server ephemeral key")
 
         transcript = eph_pub.to_bytes(256, "big") + srv_eph.to_bytes(256, "big") + client_nonce
         if not verify_schnorr(pub_hex, transcript, hs["sig"]):
-            raise ValueError("Node public key signature verification failed")
+            raise NodeCertificateError("Node public key signature verification failed")
 
         shared_secret = pow(srv_eph, eph_priv, DH_P).to_bytes(256, "big")
         session_key = hashlib.sha256(shared_secret + client_nonce).digest()
@@ -248,7 +278,7 @@ def fetch_node(dns, domain, path):
 
     r_nonce, tag, body = resp[:16], resp[16:48], resp[48:]
     if not hmac.compare_digest(tag, hmac.new(session_key, r_nonce + body, hashlib.sha256).digest()):
-        raise ValueError("Session HMAC mismatch")
+        raise NodeCertificateError("Session integrity check failed")
     return json.loads(cipher(body, r_nonce, session_key))
 
 
@@ -316,18 +346,36 @@ def import_github_files(repo_input, branch_input):
     return files, f"{owner}/{repo}@{used_branch}"
 
 
+ERRORS = {
+    "nx": (404, "This site can’t be reached", "{h}’s server IP address could not be found.", "DNS_PROBE_FINISHED_NXDOMAIN", "warn"),
+    "400": (400, "Bad Request", "Your browser sent a request that {h} could not understand.", "HTTP ERROR 400", "warn"),
+    "403": (403, "Access to {plain} was denied", "You don’t have authorization to view this page on {h}.", "HTTP ERROR 403", "lock"),
+    "404": (404, "This {plain} page can’t be found", "No webpage was found for this address on {h}.", "HTTP ERROR 404", "warn"),
+    "405": (405, "This page isn’t working", "The requested HTTP method is not allowed for {h}.", "HTTP ERROR 405", "warn"),
+    "413": (413, "Payload Too Large", "The request entity sent to {h} exceeds the maximum size limit.", "HTTP ERROR 413", "warn"),
+    "500": (500, "This page isn’t working", "{h} is currently unable to handle this request.", "HTTP ERROR 500", "warn"),
+    "refused": (502, "This site can’t be reached", "{h} refused to connect.", "ERR_CONNECTION_REFUSED", "warn"),
+    "unreachable": (502, "This site can’t be reached", "{h} is unreachable from this network.", "ERR_ADDRESS_UNREACHABLE", "warn"),
+    "reset": (502, "This site can’t be reached", "The connection to {h} was reset.", "ERR_CONNECTION_RESET", "warn"),
+    "bad": (502, "This page isn’t working", "{h} sent an invalid response.", "ERR_INVALID_RESPONSE", "warn"),
+    "timeout": (504, "This site can’t be reached", "{h} took too long to respond.", "ERR_CONNECTION_TIMED_OUT", "warn"),
+    "loop": (508, "This page isn’t working", "{h} redirected you too many times.", "ERR_TOO_MANY_REDIRECTS", "warn"),
+    "cert": (526, "Your connection is not private", "Attackers might be trying to steal your information from {h} (invalid node public key signature).", "ERR_CERT_AUTHORITY_INVALID", "lock"),
+}
+
+
 def error_page(kind, host):
-    h = f"<b>{html.escape(host)}</b>"
-    title, text, code = {
-        "nx": ("This site can’t be reached", f"{h}’s server IP address could not be found.", "DNS_PROBE_FINISHED_NXDOMAIN"),
-        "404": (f"This {html.escape(host)} page can’t be found", f"No webpage was found for this address on {h}.", "HTTP ERROR 404"),
-        "refused": ("This site can’t be reached", f"{h} refused to connect.", "ERR_CONNECTION_REFUSED"),
-        "timeout": ("This site can’t be reached", f"{h} took too long to respond.", "ERR_CONNECTION_TIMED_OUT"),
-        "bad": ("This page isn’t working", f"{h} sent an invalid response.", "ERR_INVALID_RESPONSE"),
-    }[kind]
-    icon = '<svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>'
-    return f"""<!DOCTYPE html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{html.escape(host)}</title><style>
+    status, title_tpl, text_tpl, code, icon_type = ERRORS.get(kind, ERRORS["500"])
+    plain = html.escape(host)
+    h = f"<b>{plain}</b>"
+    title = title_tpl.format(plain=plain, h=h)
+    text = text_tpl.format(plain=plain, h=h)
+    if icon_type == "lock":
+        icon = '<svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#d93025" stroke-width="1.6"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>'
+    else:
+        icon = '<svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>'
+    body = f"""<!DOCTYPE html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{plain}</title><style>
 :root{{color-scheme:light dark}}body{{font:15px/1.6 system-ui,sans-serif;background:#fff;color:#5f6368;margin:0;padding:14vh 24px}}
 main{{max-width:540px;margin:auto}}h1{{font-size:24px;font-weight:500;color:#202124;margin:12px 0}}small{{display:block;margin:12px 0 32px}}
 button{{float:right;background:#1a73e8;color:#fff;border:0;border-radius:20px;padding:9px 22px;cursor:pointer}}
@@ -335,6 +383,7 @@ button{{float:right;background:#1a73e8;color:#fff;border:0;border-radius:20px;pa
 </style><main><div>{icon}</div><h1>{title}</h1><p>{text}</p>
 <p>Try:</p><ul><li>Checking the address for typos</li><li>Checking the connection</li></ul>
 <small>{code}</small><button onclick="location.reload()">Reload</button></main>""".encode()
+    return status, body
 
 
 UI = r"""<!DOCTYPE html>
@@ -770,157 +819,205 @@ class Handler(BaseHTTPRequestHandler):
         host = self.headers.get("Host", f"localhost:{PORT}")
         return f"{proto}://{host}"
 
-    def send(self, body, mime, status=200, site=False, cors=False):
+    def send(self, body, mime, status=200, site=False, cors=False, head_only=False):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         if site or cors:
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
         if site:
             self.send_header("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-modals")
         self.end_headers()
-        self.wfile.write(body)
+        if not head_only:
+            self.wfile.write(body)
 
     def reply(self, ok, message="", status=200, cors=False, **extra):
         self.send(json.dumps({"ok": ok, "message": message, **extra}).encode(), "application/json", status=status, cors=cors)
 
-    def error(self, kind, host, status):
-        self.send(error_page(kind, host), "text/html; charset=utf-8", status, site=True)
+    def error(self, kind, host, head_only=False):
+        status, body = error_page(kind, host)
+        self.send(body, "text/html; charset=utf-8", status=status, site=True, head_only=head_only)
 
     def do_OPTIONS(self):
         self.send(b"", "text/plain", status=204, cors=True)
 
+    def do_HEAD(self):
+        self.handle_read(head_only=True)
+
     def do_GET(self):
-        parsed = urlparse(self.path)
-        path = parsed.path
-        qs = parse_qs(parsed.query)
+        self.handle_read(head_only=False)
 
-        if path == "/":
-            return self.send(UI.encode(), "text/html; charset=utf-8")
+    def do_PUT(self):
+        self.error("405", self.headers.get("Host", "localhost"))
 
-        if path == "/api/v1/resolve":
-            dom = qs.get("domain", [""])[0].strip().lower()
-            if not dom:
-                return self.reply(False, "Domain parameter is required.", status=400, cors=True)
-            conn = get_db()
-            try:
-                name, row = find_site(conn, dom)
-            finally:
-                conn.close()
-            if not row:
-                return self.reply(True, "NXDOMAIN", cors=True, exists=False, domain=dom)
-            dns = json.loads(row["dns_json"] or "{}")
-            ext_mode = bool(dns.get("aaaa") and dns.get("port"))
-            info = {
-                "exists": True,
-                "domain": name,
-                "parent": row["parent"] or "",
-                "tld": name.rsplit(".", 1)[-1],
-                "cname": dns.get("cname", ""),
-                "site_url": f"/site/{quote(name)}/"
-            }
-            if ext_mode:
-                info["aaaa"] = dns.get("aaaa", "")
-                info["port"] = int(dns.get("port", 0))
-                info["pub_key"] = dns.get("pub_key", "")
-            return self.reply(True, "NOERROR", cors=True, **info)
+    def do_DELETE(self):
+        self.error("405", self.headers.get("Host", "localhost"))
 
-        if path == "/api/v1/search":
-            q = qs.get("q", [""])[0].strip().lower()
-            conn = get_db()
-            try:
-                rows = conn.execute("SELECT domain, parent, dns_json FROM domains").fetchall()
-            finally:
-                conn.close()
-            results = []
-            for r in rows:
-                name = r["domain"]
-                cname = json.loads(r["dns_json"] or "{}").get("cname", "")
-                if not q or (name.endswith(q) if q.startswith(".") else (q in name or q in cname)):
-                    results.append({
-                        "domain": name,
-                        "parent": r["parent"] or "",
-                        "tld": name.rsplit(".", 1)[-1],
-                        "site_url": f"/site/{quote(name)}/"
-                    })
-            return self.reply(True, "OK", cors=True, query=q, count=len(results), results=results)
+    def do_PATCH(self):
+        self.error("405", self.headers.get("Host", "localhost"))
 
-        if path == "/api/v1/tlds":
-            conn = get_db()
-            try:
-                rows = conn.execute("SELECT domain FROM domains").fetchall()
-            finally:
-                conn.close()
-            tlds = sorted({r["domain"].rsplit(".", 1)[-1] for r in rows})
-            return self.reply(True, "OK", cors=True, count=len(tlds), tlds=tlds)
-
-        if not path.startswith("/site/"):
-            return self.error("404", self.headers.get("Host", "localhost"), 404)
-
-        host, slash, raw_sub = path[6:].partition("/")
-        host = unquote(host).lower()
-        if not slash:
-            self.send_response(301)
-            self.send_header("Location", f"/site/{quote(host)}/")
-            self.send_header("Content-Length", "0")
-            return self.end_headers()
-
-        sub = clean_subpath(raw_sub)
-        conn = get_db()
+    def handle_read(self, head_only=False):
         try:
-            name, row = find_site(conn, host)
-        finally:
-            conn.close()
-        if not row:
-            return self.error("nx", host, 404)
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
 
-        dns = json.loads(row["dns_json"] or "{}")
-        if dns.get("aaaa") and dns.get("port"):
+            if path == "/":
+                return self.send(UI.encode(), "text/html; charset=utf-8", head_only=head_only)
+
+            if path == "/api/v1/resolve":
+                dom = qs.get("domain", [""])[0].strip().lower()
+                if not dom:
+                    return self.reply(False, "Domain parameter is required.", status=400, cors=True)
+                conn = get_db()
+                try:
+                    name, row = find_site(conn, dom)
+                except RedirectLoopError:
+                    return self.reply(False, "ERR_TOO_MANY_REDIRECTS", status=508, cors=True)
+                finally:
+                    conn.close()
+                if not row:
+                    return self.reply(True, "NXDOMAIN", cors=True, exists=False, domain=dom)
+                dns = json.loads(row["dns_json"] or "{}")
+                ext_mode = bool(dns.get("aaaa") and dns.get("port"))
+                info = {
+                    "exists": True,
+                    "domain": name,
+                    "parent": row["parent"] or "",
+                    "tld": name.rsplit(".", 1)[-1],
+                    "cname": dns.get("cname", ""),
+                    "site_url": f"/site/{quote(name)}/"
+                }
+                if ext_mode:
+                    info["aaaa"] = dns.get("aaaa", "")
+                    info["port"] = int(dns.get("port", 0))
+                    info["pub_key"] = dns.get("pub_key", "")
+                return self.reply(True, "NOERROR", cors=True, **info)
+
+            if path == "/api/v1/search":
+                q = qs.get("q", [""])[0].strip().lower()
+                conn = get_db()
+                try:
+                    rows = conn.execute("SELECT domain, parent, dns_json FROM domains").fetchall()
+                finally:
+                    conn.close()
+                results = []
+                for r in rows:
+                    name = r["domain"]
+                    cname = json.loads(r["dns_json"] or "{}").get("cname", "")
+                    if not q or (name.endswith(q) if q.startswith(".") else (q in name or q in cname)):
+                        results.append({
+                            "domain": name,
+                            "parent": r["parent"] or "",
+                            "tld": name.rsplit(".", 1)[-1],
+                            "site_url": f"/site/{quote(name)}/"
+                        })
+                return self.reply(True, "OK", cors=True, query=q, count=len(results), results=results)
+
+            if path == "/api/v1/tlds":
+                conn = get_db()
+                try:
+                    rows = conn.execute("SELECT domain FROM domains").fetchall()
+                finally:
+                    conn.close()
+                tlds = sorted({r["domain"].rsplit(".", 1)[-1] for r in rows})
+                return self.reply(True, "OK", cors=True, count=len(tlds), tlds=tlds)
+
+            if not path.startswith("/site/"):
+                return self.error("404", self.headers.get("Host", "localhost"), head_only=head_only)
+
+            host, slash, raw_sub = path[6:].partition("/")
+            host = unquote(host).lower()
+            if not host or not DOMAIN_RE.match(host):
+                return self.error("400", host or "invalid-host", head_only=head_only)
+
+            if not slash:
+                self.send_response(301)
+                self.send_header("Location", f"/site/{quote(host)}/")
+                self.send_header("Content-Length", "0")
+                return self.end_headers()
+
             try:
-                ext = fetch_node(dns, name, "/" + sub)
-                body = base64.b64decode(ext["b64"]) if "b64" in ext else ext["html"].encode()
-                mime = str(ext.get("mime", "text/html; charset=utf-8"))
-                if "\r" in mime or "\n" in mime:
-                    raise ValueError("Invalid MIME header")
-            except socket.timeout:
-                return self.error("timeout", host, 504)
-            except OSError:
-                return self.error("refused", host, 502)
-            except Exception:
-                return self.error("bad", host, 502)
+                sub = clean_subpath(raw_sub)
+            except PermissionError:
+                return self.error("403", host, head_only=head_only)
+
+            conn = get_db()
+            try:
+                name, row = find_site(conn, host)
+            except RedirectLoopError:
+                return self.error("loop", host, head_only=head_only)
+            finally:
+                conn.close()
+
+            if not row:
+                return self.error("nx", host, head_only=head_only)
+
+            dns = json.loads(row["dns_json"] or "{}")
+            if dns.get("aaaa") and dns.get("port"):
+                try:
+                    ext = fetch_node(dns, name, "/" + sub)
+                    body = base64.b64decode(ext["b64"]) if "b64" in ext else ext["html"].encode()
+                    mime = str(ext.get("mime", "text/html; charset=utf-8"))
+                    if "\r" in mime or "\n" in mime:
+                        raise ValueError("Invalid MIME header")
+                except NodeCertificateError:
+                    return self.error("cert", host, head_only=head_only)
+                except socket.timeout:
+                    return self.error("timeout", host, head_only=head_only)
+                except ConnectionRefusedError:
+                    return self.error("refused", host, head_only=head_only)
+                except (ConnectionResetError, BrokenPipeError):
+                    return self.error("reset", host, head_only=head_only)
+                except OSError as e:
+                    if e.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL):
+                        return self.error("unreachable", host, head_only=head_only)
+                    return self.error("refused", host, head_only=head_only)
+                except Exception:
+                    return self.error("bad", host, head_only=head_only)
+
+                if mime.startswith("text/html"):
+                    body = inject_html_runtime(body, self.base_origin(), name)
+                return self.send(body, mime, site=True, head_only=head_only)
+
+            files = json.loads(row["files_json"] or "{}")
+            entry = files.get(sub)
+            if not entry:
+                return self.error("404", host, head_only=head_only)
+            body = base64.b64decode(entry["b64"])
+            mime = guess_mime(sub)
             if mime.startswith("text/html"):
                 body = inject_html_runtime(body, self.base_origin(), name)
-            return self.send(body, mime, site=True)
-
-        files = json.loads(row["files_json"] or "{}")
-        entry = files.get(sub)
-        if not entry:
-            return self.error("404", host, 404)
-        body = base64.b64decode(entry["b64"])
-        mime = guess_mime(sub)
-        if mime.startswith("text/html"):
-            body = inject_html_runtime(body, self.base_origin(), name)
-        self.send(body, mime, site=True)
+            self.send(body, mime, site=True, head_only=head_only)
+        except Exception:
+            self.error("500", self.headers.get("Host", "localhost"), head_only=head_only)
 
     def do_POST(self):
         try:
+            path = urlparse(self.path).path
+            if not path.startswith("/api/"):
+                return self.error("405", self.headers.get("Host", "localhost"))
             size = int(self.headers.get("Content-Length", 0))
-            if not 0 < size <= MAX_BODY:
-                return self.reply(False, "Request body is empty or exceeds size limit.")
+            if size > MAX_BODY:
+                return self.reply(False, "HTTP ERROR 413: Payload exceeds 16 MB limit.", status=413)
+            if size <= 0:
+                return self.reply(False, "HTTP ERROR 400: Empty request body.", status=400)
             if not self.headers.get("Content-Type", "").startswith("application/json"):
-                return self.reply(False, "Invalid content type.")
+                return self.reply(False, "HTTP ERROR 400: Content-Type must be application/json.", status=400)
             data = json.loads(self.rfile.read(size))
             with LOCK:
                 conn = get_db()
                 try:
-                    self.api(conn, urlparse(self.path).path, data)
+                    self.api(conn, path, data)
                 finally:
                     conn.close()
         except (ValueError, KeyError, TypeError, AttributeError) as e:
-            self.reply(False, str(e) or "Invalid request payload.")
+            self.reply(False, str(e) or "Invalid request payload.", status=400)
+        except Exception:
+            self.reply(False, "HTTP ERROR 500: Internal server error.", status=500)
 
     def api(self, conn, path, p):
         if path == "/api/keygen":
@@ -1100,7 +1197,7 @@ class Handler(BaseHTTPRequestHandler):
             conn.commit()
             return self.reply(True, f"Deployed {len(files)} files from {ref} to {domain}.")
 
-        self.reply(False, "Unknown request.")
+        self.reply(False, "Unknown endpoint.", status=404)
 
     def log_message(self, *args):
         pass
