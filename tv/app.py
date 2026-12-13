@@ -1,6 +1,6 @@
 import os
 import re
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 import xml.etree.ElementTree as ET
 from bs4 import BeautifulSoup
 from flask import Flask, Response, render_template_string, request
@@ -8,7 +8,7 @@ import requests
 
 app = Flask(__name__)
 
-# Set your sitemap URL here (main site URL is derived automatically)
+# Set your sitemap URL here
 SITEMAP_URL = "https://www.filmyzilla97.com/sitemap.xml"
 BASE_URL = f"{urlparse(SITEMAP_URL).scheme}://{urlparse(SITEMAP_URL).netloc}"
 
@@ -17,11 +17,18 @@ HEADERS = {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         " (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
     ),
+    "Referer": f"{BASE_URL}/",
     "Accept": "*/*",
 }
 
+SITEMAP_CACHE = []
+
 
 def parse_sitemap(sitemap_url, limit=500):
+    global SITEMAP_CACHE
+    if SITEMAP_CACHE:
+        return SITEMAP_CACHE
+
     urls = []
     try:
         resp = requests.get(sitemap_url, headers=HEADERS, timeout=12)
@@ -39,12 +46,15 @@ def parse_sitemap(sitemap_url, limit=500):
                     break
         else:
             for loc in root.findall(".//url/loc"):
-                urls.append(loc.text.strip())
+                if loc.text:
+                    urls.append(loc.text.strip())
                 if len(urls) >= limit:
                     break
     except Exception as e:
         print(f"Sitemap error: {e}")
-    return list(set(urls))
+
+    SITEMAP_CACHE = list(set(urls))
+    return SITEMAP_CACHE
 
 
 # Extract hidden /verified/ server paths from scripts and tag attributes
@@ -85,49 +95,59 @@ def resolve_page_or_media(target_url):
     session.headers.update(HEADERS)
 
     resp = session.get(target_url, allow_redirects=True, timeout=15, stream=True)
-    final_url = resp.url
-    content_type = resp.headers.get("Content-Type", "").lower()
-    content_disp = resp.headers.get("Content-Disposition", "").lower()
+    try:
+        final_url = resp.url
+        content_type = resp.headers.get("Content-Type", "").lower()
+        content_disp = resp.headers.get("Content-Disposition", "").lower()
 
-    is_direct_media = (
-        ("/verified/" in final_url.lower() and "text/html" not in content_type)
-        or "attachment" in content_disp
-        or "video/" in content_type
-        or "audio/" in content_type
-        or "octet-stream" in content_type
-        or any(
-            final_url.lower().endswith(ext)
-            for ext in [".mp4", ".mp3", ".mkv", ".webm", ".m4a"]
+        is_direct_media = (
+            (
+                "/verified/" in final_url.lower()
+                and "text/html" not in content_type
+            )
+            or "attachment" in content_disp
+            or "video/" in content_type
+            or "audio/" in content_type
+            or "octet-stream" in content_type
+            or any(
+                final_url.lower().endswith(ext)
+                for ext in [".mp4", ".mp3", ".mkv", ".webm", ".m4a"]
+            )
         )
-    )
 
-    if is_direct_media:
+        if is_direct_media:
+            media_kind = (
+                "audio"
+                if ("audio/" in content_type or ".mp3" in final_url.lower())
+                else "video"
+            )
+            return {
+                "media_kind": media_kind,
+                "stream_url": final_url,
+                "title": (
+                    unquote(os.path.basename(urlparse(final_url).path))
+                    or "Resolved Media"
+                ),
+                "thumbnail": None,
+                "verified_servers": [],
+                "other_links": [],
+            }
+
+        html = resp.text
+    finally:
         resp.close()
-        media_kind = (
-            "audio"
-            if ("audio/" in content_type or ".mp3" in final_url.lower())
-            else "video"
-        )
-        return {
-            "media_kind": media_kind,
-            "stream_url": final_url,
-            "title": (
-                unquote(os.path.basename(urlparse(final_url).path))
-                or "Resolved Media"
-            ),
-            "thumbnail": None,
-            "verified_servers": [],
-            "other_links": [],
-        }
 
-    html = resp.text
     verified_servers = extract_verified_links(html, final_url)
 
     soup = BeautifulSoup(html, "html.parser")
     for tag in soup(["style", "script", "link"]):
         tag.decompose()
 
-    title = soup.title.string.strip() if soup.title else final_url
+    title = (
+        soup.title.string.strip()
+        if (soup.title and soup.title.string)
+        else final_url
+    )
 
     thumbnail = None
     og_img = soup.find("meta", property="og:image")
@@ -334,14 +354,22 @@ def stream():
     )
 
     def generate():
-        for chunk in r.iter_content(chunk_size=1024 * 512):
-            if chunk:
-                yield chunk
+        try:
+            for chunk in r.iter_content(chunk_size=1024 * 512):
+                if chunk:
+                    yield chunk
+        finally:
+            r.close()
 
     orig_type = r.headers.get("Content-Type", "").lower()
-    filename = unquote(os.path.basename(urlparse(r.url).path)) or "video.mp4"
+    raw_name = unquote(os.path.basename(urlparse(r.url).path)) or "video.mp4"
+    # Prevent WSGI latin-1 header encoding crash on non-ASCII filenames
+    safe_ascii = (
+        re.sub(r"[^\x20-\x7E]", "_", raw_name).replace('"', "") or "video.mp4"
+    )
+    utf8_name = quote(raw_name)
 
-    if "audio" in orig_type or filename.endswith(".mp3"):
+    if "audio" in orig_type or raw_name.lower().endswith(".mp3"):
         clean_type = "audio/mpeg"
     elif "video" in orig_type or "octet-stream" in orig_type or not orig_type:
         clean_type = "video/mp4"
@@ -358,7 +386,9 @@ def stream():
         resp_headers["Content-Range"] = r.headers["Content-Range"]
 
     disposition = "attachment" if mode == "download" else "inline"
-    resp_headers["Content-Disposition"] = f'{disposition}; filename="{filename}"'
+    resp_headers["Content-Disposition"] = (
+        f'{disposition}; filename="{safe_ascii}"; filename*=UTF-8\'\'{utf8_name}'
+    )
 
     return Response(generate(), status=r.status_code, headers=resp_headers)
 
