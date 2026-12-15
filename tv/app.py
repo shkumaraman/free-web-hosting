@@ -17,7 +17,7 @@ from flask import Flask, jsonify, render_template_string, request
 
 app = Flask(__name__)
 
-SITEMAP_URL = "https://filmyzilla97.com/sitemap.xml"
+SITEMAP_URL = "https://filmyzilla104.com/sitemap.xml"
 BASE_URL = f"{urlparse(SITEMAP_URL).scheme}://{urlparse(SITEMAP_URL).netloc}"
 
 HEADERS = {
@@ -29,10 +29,13 @@ HEADERS = {
     "Accept": "*/*",
 }
 
-SITEMAP_CACHE = {"urls": [], "titles": {}, "failed": 0, "expires": 0}
+SITEMAP_CACHE = {"urls": [], "titles": {}, "index": {}, "failed": 0, "expires": 0}
 TITLE_CACHE = {}
 THUMB_CACHE = {}
+HOME_CACHE = {"items": [], "expires": 0}
 PER_PAGE = 60
+HOME_COUNT = 4
+SUGGEST_COUNT = 8
 
 ROOMS = {}
 ROOMS_LOCK = threading.Lock()
@@ -43,10 +46,19 @@ JUNK_TEXT = re.compile(
     re.IGNORECASE,
 )
 JUNK_URL = re.compile(r"email-protection|dmca[-_]?complaint", re.IGNORECASE)
+SKIP_PAGES = re.compile(
+    r"/(about|contact|privacy|terms|dmca|category|tag|author|page|login|register)([-_/.]|$)",
+    re.IGNORECASE,
+)
+SPLITTER = re.compile(r"[\s\-_/+.]+")
 
 
 def clean_text(text):
     return " ".join(JUNK_TEXT.sub(" ", text).split()).strip(" -|:,")
+
+
+def norm(text):
+    return " ".join(SPLITTER.split(unquote(text).lower())).strip()
 
 
 def is_web_url(url):
@@ -79,8 +91,11 @@ def safe_get(session, url, **kwargs):
         resp = session.get(url, allow_redirects=False, **kwargs)
         if not resp.is_redirect:
             return resp
-        url = urljoin(url, resp.headers["Location"])
+        location = resp.headers.get("Location")
         resp.close()
+        if not location:
+            raise ValueError("Bad redirect")
+        url = urljoin(url, location)
     raise ValueError("Too many redirects")
 
 
@@ -95,7 +110,12 @@ def read_html(resp, max_bytes=524288):
         if total >= max_bytes:
             break
     raw = b"".join(chunks)[:max_bytes]
-    return raw.decode(resp.encoding or "utf-8", errors="replace")
+    content_type = resp.headers.get("Content-Type", "").lower()
+    encoding = resp.encoding if "charset" in content_type and resp.encoding else "utf-8"
+    try:
+        return raw.decode(encoding, errors="replace")
+    except LookupError:
+        return raw.decode("utf-8", errors="replace")
 
 
 def extract_thumbnail(soup, base_url):
@@ -142,6 +162,11 @@ def fetch_sitemap(sitemap_url):
         return False, [], False
 
 
+def url_key(url):
+    parsed = urlparse(url)
+    return norm(parsed.path + (" " + parsed.query if parsed.query else ""))
+
+
 def parse_sitemap(sitemap_url):
     if time.time() < SITEMAP_CACHE["expires"]:
         return SITEMAP_CACHE["urls"]
@@ -166,27 +191,46 @@ def parse_sitemap(sitemap_url):
                         seen.add(loc)
                         pending.append(loc)
 
+    clean_urls = [u for u in urls if not JUNK_URL.search(u)]
     TITLE_CACHE.update(titles)
     SITEMAP_CACHE.update(
-        urls=[u for u in urls if not JUNK_URL.search(u)],
+        urls=clean_urls,
         titles=titles,
+        index={u: url_key(u) for u in clean_urls},
         failed=failed,
         expires=time.time() + (60 if failed else 3600),
     )
     return SITEMAP_CACHE["urls"]
 
 
-HOME_CACHE = []
-SKIP_PAGES = re.compile(
-    r"/(about|contact|privacy|terms|dmca|category|tag|author|page|login|register)([-_/.]|$)",
-    re.IGNORECASE,
-)
-
-
 def slug_name(url):
     name = unquote(urlparse(url).path.rstrip("/").split("/")[-1])
     name = re.sub(r"\.(html?|php)$", "", name)
     return clean_text(name.replace("-", " ").replace("_", " ")) or url
+
+
+def search_urls(query, skip_pages=False, limit=None):
+    tokens = [t for t in SPLITTER.split(query.lower()) if t]
+    if not tokens:
+        return []
+    index = SITEMAP_CACHE["index"]
+    ranked = []
+    for pos, url in enumerate(SITEMAP_CACHE["urls"]):
+        if skip_pages and (not urlparse(url).path.strip("/") or SKIP_PAGES.search(url)):
+            continue
+        key = index.get(url)
+        if key is None:
+            key = url_key(url)
+        title = norm(TITLE_CACHE.get(url, ""))
+        text = f"{key} {title}"
+        if not all(t in text for t in tokens):
+            continue
+        words = text.split()
+        prefix = all(any(w.startswith(t) for w in words) for t in tokens)
+        ranked.append((0 if prefix else 1, len(text), pos, url))
+    ranked.sort()
+    found = [r[3] for r in ranked]
+    return found[:limit] if limit else found
 
 
 def page_card(url):
@@ -208,7 +252,7 @@ def page_card(url):
                             THUMB_CACHE[url] = thumb
             finally:
                 resp.close()
-        except (requests.RequestException, ValueError) as e:
+        except Exception as e:
             print(f"Page error ({url}): {e}")
     return {
         "url": url,
@@ -218,16 +262,20 @@ def page_card(url):
 
 
 def home_videos():
-    if not HOME_CACHE:
-        pages = [
-            u
-            for u in parse_sitemap(SITEMAP_URL)
-            if urlparse(u).path.strip("/") and not SKIP_PAGES.search(u)
-        ][:4]
-        if pages:
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                HOME_CACHE.extend(pool.map(page_card, pages))
-    return HOME_CACHE[:4]
+    if HOME_CACHE["items"] and time.time() < HOME_CACHE["expires"]:
+        return HOME_CACHE["items"]
+    pages = [
+        u
+        for u in parse_sitemap(SITEMAP_URL)
+        if urlparse(u).path.strip("/") and not SKIP_PAGES.search(u)
+    ][:HOME_COUNT]
+    items = []
+    if pages:
+        with ThreadPoolExecutor(max_workers=HOME_COUNT) as pool:
+            items = list(pool.map(page_card, pages))
+    HOME_CACHE["items"] = items
+    HOME_CACHE["expires"] = time.time() + 3600 if items else 0
+    return items
 
 
 def extract_verified_links(html, base_url):
@@ -338,7 +386,8 @@ def resolve_page_or_media(target_url):
     for a in soup.find_all("a", href=True):
         u = urljoin(final_url, a["href"]).split("#")[0]
         if (
-            urlparse(u).netloc == base_domain
+            is_web_url(u)
+            and urlparse(u).netloc == base_domain
             and u not in seen
             and u not in verified_servers
             and not JUNK_URL.search(u)
@@ -360,10 +409,15 @@ def resolve_page_or_media(target_url):
 
     direct_stream = None
     media_kind = "video"
-    if verified_servers:
-        direct_stream, ctype = get_final_cdn_url(verified_servers[0], session)
-        if "audio/" in ctype or ".mp3" in direct_stream.lower():
-            media_kind = "audio"
+    for server in verified_servers[:3]:
+        try:
+            direct_stream, ctype = get_final_cdn_url(server, session)
+            if "audio/" in ctype or ".mp3" in direct_stream.lower():
+                media_kind = "audio"
+            break
+        except Exception as e:
+            print(f"Server error ({server}): {e}")
+            direct_stream = None
 
     return {
         "page_url": target_url,
@@ -450,27 +504,29 @@ UI_TEMPLATE = """
         .search button { width: 60px; flex: none; display: grid; place-items: center; background: #f8f8f8; color: #0f0f0f; border: 1px solid #ccc; border-left: 0; border-radius: 0 22px 22px 0; cursor: pointer; }
         .search button:hover { background: #eee; }
 
-        .suggest-box { position: absolute; top: calc(100% + 6px); left: 0; right: 0; background: #fff; border: 1px solid #e0e0e0; border-radius: 16px; box-shadow: 0 8px 24px rgba(0,0,0,0.14); z-index: 35; overflow: hidden; max-height: 360px; overflow-y: auto; }
-        .suggest-item { display: flex; align-items: center; gap: 10px; padding: 10px 14px; font-size: 14px; color: #0f0f0f; border-bottom: 1px solid #f4f4f4; }
+        .suggest-box { position: absolute; top: calc(100% + 6px); left: 0; right: 0; background: #fff; border: 1px solid #e0e0e0; border-radius: 16px; box-shadow: 0 8px 24px rgba(0,0,0,0.14); z-index: 35; overflow: hidden; max-height: 420px; overflow-y: auto; text-align: left; }
+        .suggest-item { display: flex; align-items: center; gap: 12px; padding: 8px 12px; font-size: 14px; color: #0f0f0f; border-bottom: 1px solid #f4f4f4; }
         .suggest-item:last-child { border-bottom: 0; }
         .suggest-item:hover, .suggest-item.active { background: #f2f2f2; }
-        .suggest-item img { width: 48px; height: 28px; object-fit: contain; border-radius: 6px; flex: none; background: #f4f4f4; }
-        .suggest-item span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .suggest-media { width: 72px; aspect-ratio: 16 / 9; border-radius: 6px; background: #f2f2f2; display: grid; place-items: center; flex: none; overflow: hidden; }
+        .suggest-media img { width: 100%; height: 100%; object-fit: contain; display: block; }
+        .suggest-item span { min-width: 0; line-height: 1.35; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 
         .top-float { position: fixed; top: calc(10px + env(safe-area-inset-top)); left: calc(12px + env(safe-area-inset-left)); z-index: 15; }
 
-        .home { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; padding: 0 16px 10vh; }
+        .home { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; padding: 0 16px 8vh; }
         .home .logo { font-size: 34px; }
         .home .logo svg { width: 48px; height: 48px; }
         .home .search { height: 48px; }
         .home .search input { border-radius: 24px 0 0 24px; }
         .home .search button { border-radius: 0 24px 24px 0; }
-        .videos { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; width: 100%; max-width: 660px; }
-        .video-card { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 10px 8px; border-radius: 12px; background: #f2f2f2; text-align: center; overflow: hidden; }
+        .videos { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; width: 100%; max-width: 780px; }
+        .video-card { min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 10px; border-radius: 12px; background: #f2f2f2; text-align: center; overflow: hidden; }
         .video-card:hover { background: #e5e5e5; }
-        .video-card svg { width: 34px; height: 34px; }
-        .video-card img.home-thumb { width: auto; max-width: 100%; height: 68px; object-fit: contain; border-radius: 8px; }
-        .video-card span { min-width: 0; max-width: 100%; font-size: 12px; line-height: 1.35; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+        .video-card svg { width: 40px; height: 40px; }
+        .video-card img.home-thumb { width: 100%; aspect-ratio: 16 / 9; object-fit: contain; border-radius: 8px; background: #e0e0e0; display: block; }
+        .video-card .home-fallback { width: 100%; aspect-ratio: 16 / 9; border-radius: 8px; background: #e0e0e0; display: grid; place-items: center; }
+        .video-card span { min-width: 0; max-width: 100%; font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
         .btn.active { background: #0f0f0f; color: #fff; }
         [hidden] { display: none !important; }
 
@@ -489,6 +545,13 @@ UI_TEMPLATE = """
         audio { display: block; width: 100%; }
         .sync-pill { position: absolute; top: 10px; right: 10px; background: rgba(15,15,15,0.78); color: #fff; font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 999px; pointer-events: none; }
 
+        .touch { position: absolute; inset: 0; z-index: 3; display: grid; place-items: center; background: rgba(0, 0, 0, 0.4); cursor: pointer; }
+        .touch.floating { position: fixed; z-index: 70; }
+        .touch-btn { width: 76px; height: 76px; border: 0; border-radius: 50%; background: rgba(255, 255, 255, 0.96); color: #0f0f0f; display: grid; place-items: center; cursor: pointer; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35); transition: transform 0.15s ease; }
+        .touch-btn:hover { transform: scale(1.06); }
+        .touch-btn:focus-visible { outline: 3px solid #fff; outline-offset: 4px; }
+        .touch-btn svg { width: 34px; height: 34px; fill: #0f0f0f; stroke: #0f0f0f; margin-left: 4px; }
+
         .url { margin-top: 6px; font-size: 13px; color: #606060; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
         .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; max-width: 100%; min-height: 40px; padding: 0 16px; border: 0; border-radius: 20px; background: #f2f2f2; color: #0f0f0f; font: inherit; font-size: 14px; font-weight: 500; cursor: pointer; }
@@ -496,14 +559,14 @@ UI_TEMPLATE = """
         .btn.primary { background: #0f0f0f; color: #fff; }
         .btn.primary:hover { background: #272727; }
         .btn span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        .thumb { display: block; width: auto; max-width: 220px; max-height: 200px; object-fit: contain; border-radius: 10px; margin-top: 12px; }
+        .thumb { display: block; width: 100%; max-width: 340px; height: auto; max-height: 60vh; object-fit: contain; border-radius: 12px; margin: 14px auto 0; }
 
-        .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); gap: 12px; }
+        .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 12px; }
         .card { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 10px; border: 1px solid #e5e5e5; border-radius: 12px; }
         .card:hover { background: #f2f2f2; }
-        .card-media { width: 88px; height: 52px; border-radius: 8px; background: #f4f4f4; display: grid; place-items: center; flex: none; overflow: hidden; }
+        .card-media { width: 128px; aspect-ratio: 16 / 9; border-radius: 8px; background: #f0f0f0; display: grid; place-items: center; flex: none; overflow: hidden; }
         .card-media img { width: 100%; height: 100%; object-fit: contain; display: block; }
-        .card span { min-width: 0; font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+        .card span { min-width: 0; font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
         .muted { color: #606060; }
         .error { display: flex; gap: 10px; padding: 14px; border-radius: 12px; background: #fdecea; color: #a50e0e; overflow-wrap: anywhere; margin-bottom: 12px; }
         .error div { min-width: 0; }
@@ -519,7 +582,7 @@ UI_TEMPLATE = """
         .room-list { flex: 1; overflow-y: auto; padding: 10px 14px; display: flex; flex-direction: column; gap: 8px; }
         .room-item { display: flex; align-items: center; gap: 10px; padding: 10px; border: 1px solid #e5e5e5; border-radius: 12px; background: #fff; text-align: left; cursor: pointer; width: 100%; font: inherit; }
         .room-item:hover { background: #f5f5f5; }
-        .room-thumb { width: 64px; height: 40px; border-radius: 8px; background: #f2f2f2; display: grid; place-items: center; flex: none; overflow: hidden; }
+        .room-thumb { width: 72px; aspect-ratio: 16 / 9; border-radius: 8px; background: #f2f2f2; display: grid; place-items: center; flex: none; overflow: hidden; }
         .room-thumb img { width: 100%; height: 100%; object-fit: contain; display: block; }
         .room-item-info { flex: 1; min-width: 0; }
         .room-item-title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -527,7 +590,7 @@ UI_TEMPLATE = """
 
         .modal-center { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 16px; }
         .modal-card { width: 100%; max-width: 380px; background: #fff; border-radius: 16px; padding: 20px; box-shadow: 0 12px 36px rgba(0, 0, 0, 0.2); display: flex; flex-direction: column; gap: 12px; }
-        .modal-card h3 { font-size: 18px; }
+        .modal-card h3 { font-size: 18px; overflow-wrap: anywhere; }
         .field { display: flex; flex-direction: column; gap: 5px; }
         .field label { font-size: 12px; font-weight: 600; color: #444; }
         .field input { height: 42px; padding: 0 14px; border: 1px solid #ccc; border-radius: 10px; font: inherit; font-size: 15px; outline: none; }
@@ -568,6 +631,10 @@ UI_TEMPLATE = """
             input { font-size: 16px !important; }
         }
 
+        @media (max-width: 700px) {
+            .videos { grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: 420px; }
+        }
+
         @media (max-width: 600px) {
             header { gap: 6px; padding: 8px; }
             header .logo b { display: none; }
@@ -577,8 +644,8 @@ UI_TEMPLATE = """
             .actions .btn { flex: 1; }
             .player { border-radius: 0; margin-left: -10px; margin-right: -10px; }
             .chat-wrap { height: 280px; }
-            .videos { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-            .video-card img.home-thumb { height: 58px; }
+            .card-media { width: 104px; }
+            .thumb { max-width: 280px; }
         }
     </style>
 </head>
@@ -613,10 +680,10 @@ UI_TEMPLATE = """
     {% macro searchbar(focus) %}
         <div class="search-wrap" id="searchWrap">
             <form class="search" method="GET" action="/" role="search">
-                <input type="search" id="searchInput" name="q" placeholder="Search" aria-label="Search keyword, path or URL" value="{{ query }}" autocomplete="off" required {% if focus %}autofocus{% endif %}>
+                <input type="search" id="searchInput" name="q" placeholder="Search" aria-label="Search keyword, path or URL" aria-autocomplete="list" aria-controls="suggestBox" aria-expanded="false" value="{{ query }}" autocomplete="off" required {% if focus %}autofocus{% endif %}>
                 <button type="submit" aria-label="Search"><svg><use href="#search"/></svg></button>
             </form>
-            <div class="suggest-box" id="suggestBox" hidden></div>
+            <div class="suggest-box" id="suggestBox" role="listbox" hidden></div>
         </div>
     {% endmacro %}
 
@@ -699,9 +766,9 @@ UI_TEMPLATE = """
                     {% for v in videos[:4] %}
                         <a class="video-card" href="/watch?url={{ v.url | urlencode }}" title="{{ v.name }}" data-thumb-url="{{ v.url }}" data-fallback="video">
                             {% if v.thumb %}
-                                <img class="home-thumb" src="{{ v.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<svg><use href=&quot;#video&quot;/></svg>'">
+                                <img class="home-thumb" src="{{ v.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<div class=&quot;home-fallback&quot;><svg><use href=&quot;#play&quot;/></svg></div>'">
                             {% else %}
-                                <svg><use href="#video"/></svg>
+                                <div class="home-fallback"><svg><use href="#play"/></svg></div>
                             {% endif %}
                             <span>{{ v.name }}</span>
                         </a>
@@ -788,12 +855,12 @@ UI_TEMPLATE = """
                         <h2>Page links</h2>
                         <div class="grid">
                             {% for link in data.other_links %}
-                                <a class="card" href="/watch?url={{ link.href | urlencode }}" title="{{ link.text }}" data-thumb-url="{{ link.href }}" data-fallback="link">
+                                <a class="card" href="/watch?url={{ link.href | urlencode }}" title="{{ link.text }}" data-thumb-url="{{ link.href }}" data-fallback="play">
                                     <div class="card-media">
                                         {% if link.thumb %}
-                                            <img src="{{ link.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<svg><use href=&quot;#link&quot;/></svg>'">
+                                            <img src="{{ link.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<svg><use href=&quot;#play&quot;/></svg>'">
                                         {% else %}
-                                            <svg><use href="#link"/></svg>
+                                            <svg><use href="#play"/></svg>
                                         {% endif %}
                                     </div>
                                     <span>{{ link.text }}</span>
@@ -842,6 +909,31 @@ UI_TEMPLATE = """
         const servers = document.querySelectorAll(".server");
         let latest = 0;
         let hlsInstance = null;
+        let thumbActive = 0;
+        const thumbQueue = [];
+
+        function pumpThumbs() {
+            while (thumbActive < 4 && thumbQueue.length) {
+                const task = thumbQueue.shift();
+                thumbActive++;
+                Promise.resolve().then(task).catch(() => {}).finally(() => {
+                    thumbActive--;
+                    pumpThumbs();
+                });
+            }
+        }
+
+        function queueThumb(task) {
+            thumbQueue.push(task);
+            pumpThumbs();
+        }
+
+        function fetchThumb(url) {
+            return fetch("/thumb?url=" + encodeURIComponent(url))
+                .then((r) => r.json())
+                .then((j) => j.thumb || null)
+                .catch(() => null);
+        }
 
         function escapeHtml(str) {
             return String(str || "").replace(/[&<>"']/g, (c) => ({
@@ -870,19 +962,25 @@ UI_TEMPLATE = """
 
         function showTapToPlay(err) {
             if (!err || err.name !== "NotAllowedError" || document.getElementById("tapPlay")) return;
-            const b = document.createElement("button");
-            b.id = "tapPlay";
-            b.type = "button";
-            b.className = "btn primary";
-            b.textContent = "Tap to play";
-            b.style.cssText = "position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);z-index:2";
-            b.onclick = () => {
+            const inPlayer = player && !player.hidden;
+            const overlay = document.createElement("div");
+            overlay.id = "tapPlay";
+            overlay.className = "touch" + (inPlayer ? "" : " floating");
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "touch-btn";
+            btn.setAttribute("aria-label", "Play");
+            btn.innerHTML = '<svg><use href="#play"/></svg>';
+            overlay.appendChild(btn);
+            const start = () => {
                 const m = getMediaEl();
                 if (m) m.play().catch(() => {});
                 document.querySelectorAll("#remoteAudios audio").forEach((a) => a.play().catch(() => {}));
-                b.remove();
+                overlay.remove();
             };
-            player.appendChild(b);
+            overlay.addEventListener("click", start);
+            (inPlayer ? player : document.body).appendChild(overlay);
+            btn.focus({ preventScroll: true });
         }
 
         (function initMedia() {
@@ -982,30 +1080,29 @@ UI_TEMPLATE = """
         (function initLazyThumbnails() {
             const cards = document.querySelectorAll("[data-thumb-url]");
             if (!cards.length) return;
-            const loadThumb = async (card) => {
+            const loadThumb = (card) => {
                 const target = card.dataset.thumbUrl;
                 if (!target || card.querySelector("img")) return;
-                try {
-                    const res = await fetch("/thumb?url=" + encodeURIComponent(target));
-                    const json = await res.json();
-                    if (!json.thumb) return;
+                queueThumb(async () => {
+                    const thumb = await fetchThumb(target);
+                    if (!thumb) return;
                     const fallback = card.dataset.fallback || "play";
                     const img = document.createElement("img");
-                    img.src = json.thumb;
+                    img.src = thumb;
                     img.alt = "";
                     img.setAttribute("referrerpolicy", "no-referrer");
                     if (card.classList.contains("video-card")) {
                         img.className = "home-thumb";
-                        img.onerror = () => { img.outerHTML = `<svg><use href="#${fallback}"/></svg>`; };
-                        const oldSvg = card.querySelector("svg");
-                        if (oldSvg) oldSvg.replaceWith(img);
+                        img.onerror = () => { img.outerHTML = '<div class="home-fallback"><svg><use href="#play"/></svg></div>'; };
+                        const oldBox = card.querySelector(".home-fallback, svg");
+                        if (oldBox) oldBox.replaceWith(img);
                     } else {
                         const holder = card.querySelector(".card-media");
                         if (!holder) return;
                         img.onerror = () => { holder.innerHTML = `<svg><use href="#${fallback}"/></svg>`; };
                         holder.replaceChildren(img);
                     }
-                } catch (e) {}
+                });
             };
 
             if ("IntersectionObserver" in window) {
@@ -1020,6 +1117,8 @@ UI_TEMPLATE = """
                 cards.forEach((c) => {
                     if (!c.querySelector("img")) obs.observe(c);
                 });
+            } else {
+                cards.forEach(loadThumb);
             }
         })();
 
@@ -1032,14 +1131,33 @@ UI_TEMPLATE = """
             let timer = null;
             let seq = 0;
             let activeIdx = -1;
+            let controller = null;
+            let lastQuery = "";
+
+            function isUrlLike(q) {
+                return q.startsWith("http://") || q.startsWith("https://") || q.startsWith("/");
+            }
 
             function hideBox() {
                 box.hidden = true;
                 activeIdx = -1;
+                input.setAttribute("aria-expanded", "false");
+            }
+
+            function setActive(idx) {
+                const items = box.querySelectorAll(".suggest-item");
+                activeIdx = idx;
+                items.forEach((el, i) => {
+                    const on = i === idx;
+                    el.classList.toggle("active", on);
+                    el.setAttribute("aria-selected", on ? "true" : "false");
+                    if (on) el.scrollIntoView({ block: "nearest" });
+                });
             }
 
             function renderSuggest(items) {
                 if (!items.length) {
+                    box.replaceChildren();
                     hideBox();
                     return;
                 }
@@ -1048,61 +1166,98 @@ UI_TEMPLATE = """
                 items.forEach((item) => {
                     const a = document.createElement("a");
                     a.className = "suggest-item";
+                    a.setAttribute("role", "option");
                     a.href = "/watch?url=" + encodeURIComponent(item.url);
                     a.title = item.title;
-                    if (item.thumb) {
+                    const media = document.createElement("div");
+                    media.className = "suggest-media";
+                    const showFallback = () => { media.innerHTML = '<svg><use href="#play"/></svg>'; };
+                    const showImage = (src) => {
                         const img = document.createElement("img");
-                        img.src = item.thumb;
                         img.alt = "";
                         img.setAttribute("referrerpolicy", "no-referrer");
-                        img.onerror = () => { img.outerHTML = '<svg><use href="#play"/></svg>'; };
-                        a.appendChild(img);
+                        img.onerror = showFallback;
+                        img.src = src;
+                        media.replaceChildren(img);
+                    };
+                    if (item.thumb) {
+                        showImage(item.thumb);
                     } else {
-                        a.insertAdjacentHTML("beforeend", '<svg><use href="#play"/></svg>');
+                        showFallback();
+                        queueThumb(async () => {
+                            const thumb = await fetchThumb(item.url);
+                            if (thumb && a.isConnected) showImage(thumb);
+                        });
                     }
                     const span = document.createElement("span");
                     span.textContent = item.title;
-                    a.appendChild(span);
+                    a.append(media, span);
                     box.appendChild(a);
                 });
                 box.hidden = false;
+                input.setAttribute("aria-expanded", "true");
+            }
+
+            async function runSuggest(q) {
+                if (controller) controller.abort();
+                controller = new AbortController();
+                const cur = ++seq;
+                try {
+                    const res = await fetch("/api/suggest?q=" + encodeURIComponent(q), { signal: controller.signal });
+                    const data = await res.json();
+                    if (cur !== seq || input.value.trim() !== q) return;
+                    lastQuery = q;
+                    renderSuggest(data.items || []);
+                } catch (e) {}
             }
 
             input.addEventListener("input", () => {
                 clearTimeout(timer);
                 const q = input.value.trim();
-                if (q.length < 2 || q.startsWith("http://") || q.startsWith("https://") || q.startsWith("/")) {
+                if (q.length < 2 || isUrlLike(q)) {
+                    seq++;
+                    if (controller) controller.abort();
                     hideBox();
                     return;
                 }
-                timer = setTimeout(async () => {
-                    const cur = ++seq;
-                    try {
-                        const res = await fetch("/api/suggest?q=" + encodeURIComponent(q));
-                        const data = await res.json();
-                        if (cur === seq) renderSuggest(data.items || []);
-                    } catch (e) {}
-                }, 180);
+                timer = setTimeout(() => runSuggest(q), 150);
+            });
+
+            input.addEventListener("focus", () => {
+                const q = input.value.trim();
+                if (q.length >= 2 && !isUrlLike(q) && box.children.length && q === lastQuery) {
+                    box.hidden = false;
+                    input.setAttribute("aria-expanded", "true");
+                }
             });
 
             input.addEventListener("keydown", (e) => {
+                if (e.key === "Escape") {
+                    hideBox();
+                    return;
+                }
                 if (box.hidden) return;
                 const items = box.querySelectorAll(".suggest-item");
                 if (!items.length) return;
                 if (e.key === "ArrowDown") {
                     e.preventDefault();
-                    activeIdx = (activeIdx + 1) % items.length;
-                    items.forEach((el, i) => el.classList.toggle("active", i === activeIdx));
+                    setActive((activeIdx + 1) % items.length);
                 } else if (e.key === "ArrowUp") {
                     e.preventDefault();
-                    activeIdx = (activeIdx - 1 + items.length) % items.length;
-                    items.forEach((el, i) => el.classList.toggle("active", i === activeIdx));
+                    setActive((activeIdx - 1 + items.length) % items.length);
                 } else if (e.key === "Enter" && activeIdx >= 0) {
                     e.preventDefault();
                     window.location.href = items[activeIdx].href;
-                } else if (e.key === "Escape") {
-                    hideBox();
                 }
+            });
+
+            box.addEventListener("mousedown", (e) => e.preventDefault());
+
+            input.form.addEventListener("submit", () => {
+                clearTimeout(timer);
+                seq++;
+                if (controller) controller.abort();
+                hideBox();
             });
 
             document.addEventListener("click", (e) => {
@@ -1242,26 +1397,32 @@ UI_TEMPLATE = """
                 localStorage.setItem("sb_nick", nick);
 
                 const m = getMediaEl();
-                const res = await fetch("/api/rooms", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                        title: PAGE_DATA ? PAGE_DATA.title : "Watch Room",
-                        page_url: PAGE_DATA ? PAGE_DATA.page_url : window.location.href,
-                        stream_url: PAGE_DATA ? PAGE_DATA.stream_url : null,
-                        media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video",
-                        thumbnail: PAGE_DATA ? PAGE_DATA.thumbnail : null,
-                        verified_servers: PAGE_DATA ? PAGE_DATA.verified_servers : [],
-                        host_name: nick,
-                        password: password,
-                        playing: m ? !m.paused : true,
-                        time: m ? m.currentTime : 0
-                    })
-                });
-                const data = await res.json();
-                if (res.ok) {
-                    closeAllOverlays();
-                    enterRoom(data, true);
+                try {
+                    const res = await fetch("/api/rooms", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            title: PAGE_DATA ? PAGE_DATA.title : "Watch Room",
+                            page_url: PAGE_DATA ? PAGE_DATA.page_url : window.location.href,
+                            stream_url: PAGE_DATA ? PAGE_DATA.stream_url : null,
+                            media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video",
+                            thumbnail: PAGE_DATA ? PAGE_DATA.thumbnail : null,
+                            verified_servers: PAGE_DATA ? PAGE_DATA.verified_servers : [],
+                            host_name: nick,
+                            password: password,
+                            playing: m ? !m.paused : true,
+                            time: m ? m.currentTime : 0
+                        })
+                    });
+                    const data = await res.json();
+                    if (res.ok) {
+                        closeAllOverlays();
+                        enterRoom(data, true);
+                    } else {
+                        alert(data.error || "Could not create room");
+                    }
+                } catch (err) {
+                    alert("Could not create room");
                 }
             });
         }
@@ -1413,6 +1574,8 @@ UI_TEMPLATE = """
             if (chatSec) chatSec.hidden = true;
             const pill = document.getElementById("syncPill");
             if (pill) pill.hidden = true;
+            const tap = document.getElementById("tapPlay");
+            if (tap) tap.remove();
 
             if (alertMsg) alert(alertMsg);
             if (INIT_ROOM) window.location.href = "/";
@@ -1489,6 +1652,10 @@ UI_TEMPLATE = """
                 }
                 if (data.deleted || res.status === 404) {
                     exitRoomLocal("Room was closed by the host.");
+                    return;
+                }
+                if (res.status === 403) {
+                    exitRoomLocal("Your room session has expired.");
                     return;
                 }
                 if (!res.ok) {
@@ -1840,12 +2007,6 @@ def render_results(results, indexed, failed, nav, query=""):
     )
 
 
-def match_url(url, tokens):
-    cached_title = TITLE_CACHE.get(url, "")
-    haystack = re.sub(r"[-_/+]+", " ", f"{unquote(url)} {cached_title}".lower())
-    return all(tok in haystack for tok in tokens)
-
-
 @app.route("/")
 def index():
     query = request.args.get("q", "").strip()
@@ -1858,8 +2019,7 @@ def index():
         return watch(direct_url=urljoin(BASE_URL, query))
 
     urls = parse_sitemap(SITEMAP_URL)
-    tokens = [t for t in re.split(r"[\s\-_/+]+", query.lower()) if t]
-    results = [u for u in urls if match_url(u, tokens)]
+    results = search_urls(query)
     return render_results(
         results,
         len(urls),
@@ -1874,22 +2034,15 @@ def api_suggest():
     query = request.args.get("q", "").strip()
     if len(query) < 2 or query.startswith(("http://", "https://", "/")):
         return jsonify(items=[])
-    urls = parse_sitemap(SITEMAP_URL)
-    tokens = [t for t in re.split(r"[\s\-_/+]+", query.lower()) if t]
-    if not tokens:
-        return jsonify(items=[])
-    matches = []
-    for u in urls:
-        if urlparse(u).path.strip("/") and not SKIP_PAGES.search(u) and match_url(u, tokens):
-            matches.append(
-                {
-                    "url": u,
-                    "title": TITLE_CACHE.get(u) or slug_name(u),
-                    "thumb": THUMB_CACHE.get(u) or None,
-                }
-            )
-            if len(matches) >= 8:
-                break
+    parse_sitemap(SITEMAP_URL)
+    matches = [
+        {
+            "url": u,
+            "title": TITLE_CACHE.get(u) or slug_name(u),
+            "thumb": THUMB_CACHE.get(u) or None,
+        }
+        for u in search_urls(query, skip_pages=True, limit=SUGGEST_COUNT)
+    ]
     return jsonify(items=matches)
 
 
@@ -2101,6 +2254,8 @@ def api_join_room(room_id):
         room = ROOMS.get(room_id)
         if not room:
             return jsonify(error="Room not found or ended"), 404
+        if str(body.get("token") or "") in room["kicked"]:
+            return jsonify(error="You were removed from this room"), 403
         user = find_user(room, body)
         if user:
             token = str(body["token"])
