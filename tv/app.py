@@ -36,6 +36,7 @@ HOME_CACHE = {"items": [], "expires": 0}
 PER_PAGE = 60
 HOME_COUNT = 4
 SUGGEST_COUNT = 8
+TOUCH_LIMIT = 100
 
 ROOMS = {}
 ROOMS_LOCK = threading.Lock()
@@ -51,6 +52,10 @@ SKIP_PAGES = re.compile(
     re.IGNORECASE,
 )
 SPLITTER = re.compile(r"[\s\-_/+.]+")
+SIZE_RE = re.compile(r"(\d+(?:\.\d+)?\s*(?:[KMGT]i?B|bytes))", re.IGNORECASE)
+TOUCH_GENERIC = re.compile(
+    r"^(video\s*)?(download\s*)?(link|server|watch|play)?\s*\d*$", re.IGNORECASE
+)
 
 
 def clean_text(text):
@@ -308,6 +313,33 @@ def extract_verified_links(html, base_url):
     return sorted(verified_links)
 
 
+def extract_touch_links(soup, base_url):
+    found = []
+    seen = set()
+    for box in soup.find_all("div", class_="touch"):
+        size = ""
+        tag = box.find("small") or box.find("span")
+        if tag:
+            m = SIZE_RE.search(tag.get_text(" ", strip=True))
+            if m:
+                size = m.group(1)
+        if not size:
+            m = SIZE_RE.search(box.get_text(" ", strip=True))
+            if m:
+                size = m.group(1)
+        for a in box.find_all("a", href=True):
+            href = urljoin(base_url, a["href"].strip()).split("#")[0]
+            if not is_web_url(href) or href in seen or JUNK_URL.search(href):
+                continue
+            seen.add(href)
+            text = clean_text(a.get_text(" ", strip=True))
+            label = slug_name(href) if (not text or TOUCH_GENERIC.match(text)) else text
+            found.append({"href": href, "label": label, "text": text, "size": size})
+            if len(found) >= TOUCH_LIMIT:
+                return found
+    return found
+
+
 def get_final_cdn_url(url, session):
     resp = safe_get(session, url, timeout=15, stream=True)
     try:
@@ -353,6 +385,7 @@ def resolve_page_or_media(target_url):
                 ),
                 "thumbnail": None,
                 "verified_servers": [],
+                "touch_links": [],
                 "other_links": [],
             }
 
@@ -380,6 +413,9 @@ def resolve_page_or_media(target_url):
     THUMB_CACHE[target_url] = thumbnail or ""
     THUMB_CACHE[final_url] = thumbnail or ""
 
+    touch_links = extract_touch_links(soup, final_url)
+    touch_hrefs = {t["href"] for t in touch_links}
+
     base_domain = urlparse(final_url).netloc
     other_links = []
     seen = set()
@@ -390,6 +426,7 @@ def resolve_page_or_media(target_url):
             and urlparse(u).netloc == base_domain
             and u not in seen
             and u not in verified_servers
+            and u not in touch_hrefs
             and not JUNK_URL.search(u)
         ):
             raw = a.get_text(" ", strip=True)
@@ -426,6 +463,7 @@ def resolve_page_or_media(target_url):
         "title": title,
         "thumbnail": thumbnail,
         "verified_servers": verified_servers,
+        "touch_links": touch_links,
         "other_links": other_links[:40],
     }
 
@@ -545,12 +583,24 @@ UI_TEMPLATE = """
         audio { display: block; width: 100%; }
         .sync-pill { position: absolute; top: 10px; right: 10px; background: rgba(15,15,15,0.78); color: #fff; font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 999px; pointer-events: none; }
 
-        .touch { position: absolute; inset: 0; z-index: 3; display: grid; place-items: center; background: rgba(0, 0, 0, 0.4); cursor: pointer; }
-        .touch.floating { position: fixed; z-index: 70; }
-        .touch-btn { width: 76px; height: 76px; border: 0; border-radius: 50%; background: rgba(255, 255, 255, 0.96); color: #0f0f0f; display: grid; place-items: center; cursor: pointer; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35); transition: transform 0.15s ease; }
-        .touch-btn:hover { transform: scale(1.06); }
-        .touch-btn:focus-visible { outline: 3px solid #fff; outline-offset: 4px; }
-        .touch-btn svg { width: 34px; height: 34px; fill: #0f0f0f; stroke: #0f0f0f; margin-left: 4px; }
+        .tap-overlay { position: absolute; inset: 0; z-index: 3; display: grid; place-items: center; background: rgba(0, 0, 0, 0.4); cursor: pointer; }
+        .tap-overlay.floating { position: fixed; z-index: 70; }
+        .tap-btn { width: 76px; height: 76px; border: 0; border-radius: 50%; background: rgba(255, 255, 255, 0.96); color: #0f0f0f; display: grid; place-items: center; cursor: pointer; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35); transition: transform 0.15s ease; }
+        .tap-btn:hover { transform: scale(1.06); }
+        .tap-btn:focus-visible { outline: 3px solid #fff; outline-offset: 4px; }
+        .tap-btn svg { width: 34px; height: 34px; fill: #0f0f0f; stroke: #0f0f0f; margin-left: 4px; }
+
+        .touch-list { display: flex; flex-direction: column; gap: 10px; }
+        .touch-link { display: flex; align-items: center; gap: 14px; min-width: 0; padding: 12px 14px; border-radius: 14px; background: #0f0f0f; color: #fff; transition: background 0.15s ease, transform 0.15s ease; }
+        .touch-link:hover { background: #272727; }
+        .touch-link:active { transform: scale(0.99); }
+        .touch-link:focus-visible { outline: 3px solid #065fd4; outline-offset: 3px; }
+        .touch-play { width: 44px; height: 44px; flex: none; border-radius: 50%; background: #fff; display: grid; place-items: center; }
+        .touch-play svg { width: 20px; height: 20px; fill: #0f0f0f; stroke: #0f0f0f; margin-left: 2px; }
+        .touch-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+        .touch-label { font-size: 15px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+        .touch-sub { font-size: 12px; opacity: 0.7; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .touch-size { flex: none; background: rgba(255, 255, 255, 0.16); padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
 
         .url { margin-top: 6px; font-size: 13px; color: #606060; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
@@ -646,6 +696,8 @@ UI_TEMPLATE = """
             .chat-wrap { height: 280px; }
             .card-media { width: 104px; }
             .thumb { max-width: 280px; }
+            .touch-link { padding: 10px 12px; gap: 12px; }
+            .touch-play { width: 40px; height: 40px; }
         }
     </style>
 </head>
@@ -842,6 +894,22 @@ UI_TEMPLATE = """
                 </section>
 
                 <div id="normalOptions">
+                    {% if data.touch_links %}
+                        <h2>Links ({{ data.touch_links|length }})</h2>
+                        <div class="touch-list" id="touchList">
+                            {% for t in data.touch_links %}
+                                <a class="touch-link" href="/watch?url={{ t.href | urlencode }}" title="{{ t.href }}">
+                                    <span class="touch-play"><svg><use href="#play"/></svg></span>
+                                    <span class="touch-info">
+                                        <span class="touch-label">{{ t.label }}</span>
+                                        {% if t.text and t.text != t.label %}<span class="touch-sub">{{ t.text }}</span>{% endif %}
+                                    </span>
+                                    {% if t.size %}<span class="touch-size">{{ t.size }}</span>{% endif %}
+                                </a>
+                            {% endfor %}
+                        </div>
+                    {% endif %}
+
                     {% if data.verified_servers %}
                         <h2>Servers ({{ data.verified_servers|length }})</h2>
                         <div class="actions">
@@ -965,10 +1033,10 @@ UI_TEMPLATE = """
             const inPlayer = player && !player.hidden;
             const overlay = document.createElement("div");
             overlay.id = "tapPlay";
-            overlay.className = "touch" + (inPlayer ? "" : " floating");
+            overlay.className = "tap-overlay" + (inPlayer ? "" : " floating");
             const btn = document.createElement("button");
             btn.type = "button";
-            btn.className = "touch-btn";
+            btn.className = "tap-btn";
             btn.setAttribute("aria-label", "Play");
             btn.innerHTML = '<svg><use href="#play"/></svg>';
             overlay.appendChild(btn);
@@ -1076,6 +1144,24 @@ UI_TEMPLATE = """
                 } catch (e) {}
             });
         });
+
+        (function initTouchLinks() {
+            const list = document.getElementById("touchList");
+            if (!list) return;
+            const links = Array.from(list.querySelectorAll(".touch-link"));
+            if (!links.length) return;
+            list.addEventListener("keydown", (e) => {
+                if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+                const idx = links.indexOf(document.activeElement);
+                if (idx < 0) return;
+                e.preventDefault();
+                const next = e.key === "ArrowDown" ? Math.min(idx + 1, links.length - 1) : Math.max(idx - 1, 0);
+                links[next].focus();
+            });
+            if (!INIT_ROOM && !document.getElementById("tapPlay")) {
+                links[0].focus({ preventScroll: true });
+            }
+        })();
 
         (function initLazyThumbnails() {
             const cards = document.querySelectorAll("[data-thumb-url]");
@@ -2112,6 +2198,7 @@ def watch(direct_url=None):
                 "title": room["title"],
                 "thumbnail": room.get("thumbnail"),
                 "verified_servers": [],
+                "touch_links": [],
                 "other_links": [],
             }
         return render_page(data=data, room_info=room_info)
