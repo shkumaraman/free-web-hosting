@@ -223,11 +223,11 @@ def home_videos():
             u
             for u in parse_sitemap(SITEMAP_URL)
             if urlparse(u).path.strip("/") and not SKIP_PAGES.search(u)
-        ][:8]
+        ][:4]
         if pages:
             with ThreadPoolExecutor(max_workers=4) as pool:
                 HOME_CACHE.extend(pool.map(page_card, pages))
-    return HOME_CACHE
+    return HOME_CACHE[:4]
 
 
 def extract_verified_links(html, base_url):
@@ -429,88 +429,86 @@ UI_TEMPLATE = """
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; }
         html { -webkit-text-size-adjust: 100%; }
-        body { font-family: "Roboto", Arial, system-ui, -apple-system, sans-serif; background: #fff; color: #0f0f0f; min-height: 100vh; min-height: 100dvh; overflow-x: hidden; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+        body { font-family: Roboto, system-ui, -apple-system, "Segoe UI", sans-serif; background: #fff; color: #0f0f0f; min-height: 100vh; min-height: 100dvh; overflow-x: hidden; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
         a { text-decoration: none; color: inherit; }
         svg { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
         :focus-visible { outline: 2px solid #065fd4; outline-offset: 2px; }
 
-        .logo { display: inline-flex; align-items: center; gap: 6px; font-size: 20px; font-weight: 700; letter-spacing: -0.6px; flex: none; }
+        .logo { display: inline-flex; align-items: center; gap: 6px; font-size: 20px; font-weight: 700; letter-spacing: -0.5px; flex: none; }
         .logo svg { width: 30px; height: 30px; fill: #f00; stroke: none; }
 
         .icon-btn { width: 40px; height: 40px; flex: none; display: inline-grid; place-items: center; border: 0; border-radius: 50%; background: transparent; color: #0f0f0f; cursor: pointer; position: relative; }
         .icon-btn:hover { background: #f2f2f2; }
         .icon-btn.danger { color: #c5221f; }
         .icon-btn.danger:hover { background: #fdecea; }
-        .badge { position: absolute; top: 3px; right: 3px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: #cc0000; color: #fff; font-size: 10px; font-weight: 700; display: grid; place-items: center; }
+        .badge { position: absolute; top: 3px; right: 3px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: #0f0f0f; color: #fff; font-size: 10px; font-weight: 700; display: grid; place-items: center; }
 
         .search-wrap { position: relative; width: 100%; max-width: 600px; min-width: 0; }
-        .search { display: flex; width: 100%; min-width: 0; height: 40px; }
-        .search input { flex: 1; min-width: 0; padding: 0 16px; font: inherit; font-size: 16px; color: inherit; background: #fff; border: 1px solid #ccc; border-radius: 20px 0 0 20px; outline: none; box-shadow: inset 0 1px 2px #eee; }
-        .search input:focus { border-color: #1c62b9; }
-        .search button { width: 64px; flex: none; display: grid; place-items: center; background: #f8f8f8; color: #0f0f0f; border: 1px solid #ccc; border-left: 0; border-radius: 0 20px 20px 0; cursor: pointer; }
-        .search button:hover { background: #f0f0f0; }
+        .search { display: flex; width: 100%; min-width: 0; height: 44px; }
+        .search input { flex: 1; min-width: 0; padding: 0 18px; font: inherit; font-size: 16px; color: inherit; background: #fff; border: 1px solid #ccc; border-radius: 22px 0 0 22px; outline: none; }
+        .search input:focus { border-color: #065fd4; }
+        .search button { width: 60px; flex: none; display: grid; place-items: center; background: #f8f8f8; color: #0f0f0f; border: 1px solid #ccc; border-left: 0; border-radius: 0 22px 22px 0; cursor: pointer; }
+        .search button:hover { background: #eee; }
 
-        .suggest-box { position: absolute; top: calc(100% + 6px); left: 0; right: 0; background: #fff; border: 1px solid #e5e5e5; border-radius: 14px; box-shadow: 0 4px 20px rgba(0,0,0,0.12); z-index: 35; overflow: hidden; max-height: 360px; overflow-y: auto; }
-        .suggest-item { display: flex; align-items: center; gap: 12px; padding: 8px 14px; font-size: 14px; font-weight: 500; color: #0f0f0f; }
+        .suggest-box { position: absolute; top: calc(100% + 6px); left: 0; right: 0; background: #fff; border: 1px solid #e0e0e0; border-radius: 16px; box-shadow: 0 8px 24px rgba(0,0,0,0.14); z-index: 35; overflow: hidden; max-height: 360px; overflow-y: auto; }
+        .suggest-item { display: flex; align-items: center; gap: 10px; padding: 10px 14px; font-size: 14px; color: #0f0f0f; border-bottom: 1px solid #f4f4f4; }
+        .suggest-item:last-child { border-bottom: 0; }
         .suggest-item:hover, .suggest-item.active { background: #f2f2f2; }
-        .suggest-thumb { width: 56px; height: 32px; border-radius: 6px; background: #0f0f0f; display: grid; place-items: center; flex: none; overflow: hidden; color: #fff; }
-        .suggest-thumb img { width: 100%; height: 100%; object-fit: contain; display: block; }
+        .suggest-item img { width: 48px; height: 28px; object-fit: contain; border-radius: 6px; flex: none; background: #f4f4f4; }
         .suggest-item span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-        header { position: sticky; top: 0; z-index: 10; background: rgba(255,255,255,0.96); backdrop-filter: blur(8px); padding: 8px 16px; display: flex; align-items: center; gap: 12px; }
-        header .search-wrap { margin: 0 auto; }
-        .header-room-actions { display: flex; align-items: center; gap: 4px; margin-left: auto; flex: none; }
+        .top-float { position: fixed; top: calc(10px + env(safe-area-inset-top)); left: calc(12px + env(safe-area-inset-left)); z-index: 15; }
 
-        .home-hero { display: flex; flex-direction: column; align-items: center; gap: 18px; padding: 28px 16px 24px; }
-        .home-hero .logo { font-size: 30px; }
-        .home-hero .logo svg { width: 42px; height: 42px; }
-        .home-hero .search { height: 44px; }
-        .home-hero .search input { border-radius: 22px 0 0 22px; }
-        .home-hero .search button { border-radius: 0 22px 22px 0; }
-
-        .yt-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(230px, 100%), 1fr)); gap: 16px 14px; width: 100%; max-width: 1180px; margin: 0 auto; padding: 0 16px 32px; }
-        .yt-card { display: flex; flex-direction: column; gap: 8px; min-width: 0; border-radius: 12px; transition: background 0.15s; }
-        .yt-thumb-box { position: relative; width: 100%; aspect-ratio: 16 / 9; border-radius: 12px; background: #0f0f0f; overflow: hidden; display: grid; place-items: center; color: #fff; }
-        .yt-thumb-box img { width: 100%; height: 100%; object-fit: contain; display: block; transition: transform 0.2s ease; }
-        .yt-card:hover .yt-thumb-box img { transform: scale(1.02); }
-        .yt-card-body { display: flex; gap: 10px; align-items: flex-start; padding: 0 2px; }
-        .yt-avatar { width: 32px; height: 32px; border-radius: 50%; background: #f2f2f2; color: #0f0f0f; display: grid; place-items: center; flex: none; margin-top: 2px; }
-        .yt-avatar svg { width: 16px; height: 16px; }
-        .yt-meta { min-width: 0; flex: 1; }
-        .yt-title { font-size: 14px; font-weight: 500; line-height: 1.35; color: #0f0f0f; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-        .yt-sub { font-size: 12px; color: #606060; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-
+        .home { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; padding: 0 16px 10vh; }
+        .home .logo { font-size: 34px; }
+        .home .logo svg { width: 48px; height: 48px; }
+        .home .search { height: 48px; }
+        .home .search input { border-radius: 24px 0 0 24px; }
+        .home .search button { border-radius: 0 24px 24px 0; }
+        .videos { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; width: 100%; max-width: 660px; }
+        .video-card { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 10px 8px; border-radius: 12px; background: #f2f2f2; text-align: center; overflow: hidden; }
+        .video-card:hover { background: #e5e5e5; }
+        .video-card svg { width: 34px; height: 34px; }
+        .video-card img.home-thumb { width: auto; max-width: 100%; height: 68px; object-fit: contain; border-radius: 8px; }
+        .video-card span { min-width: 0; max-width: 100%; font-size: 12px; line-height: 1.35; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
         .btn.active { background: #0f0f0f; color: #fff; }
         [hidden] { display: none !important; }
 
-        main { width: 100%; max-width: 1180px; margin: 0 auto; padding: 12px 16px 32px; }
-        h1 { font-size: 20px; font-weight: 700; line-height: 1.35; overflow-wrap: anywhere; }
-        h2 { font-size: 16px; font-weight: 600; margin: 22px 0 12px; }
+        header { position: sticky; top: 0; z-index: 10; background: #fff; border-bottom: 1px solid #e5e5e5; padding: 8px 12px; display: flex; align-items: center; gap: 10px; }
+        header .search-wrap { margin: 0 auto; }
+        header .search { height: 40px; }
+        .header-room-actions { display: flex; align-items: center; gap: 4px; margin-left: auto; flex: none; }
+
+        main { width: 100%; max-width: 1100px; margin: 0 auto; padding: 16px; }
+        h1 { font-size: 20px; line-height: 1.4; overflow-wrap: anywhere; }
+        h2 { font-size: 16px; margin: 24px 0 12px; }
 
         .player { background: #000; border-radius: 12px; overflow: hidden; margin-bottom: 14px; position: relative; }
         video { display: block; width: 100%; aspect-ratio: 16 / 9; max-height: 70vh; object-fit: contain; }
         .audio { background: #f2f2f2; padding: 16px; }
         audio { display: block; width: 100%; }
-        .sync-pill { position: absolute; top: 10px; right: 10px; background: rgba(15,15,15,0.82); color: #fff; font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 999px; pointer-events: none; }
+        .sync-pill { position: absolute; top: 10px; right: 10px; background: rgba(15,15,15,0.78); color: #fff; font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 999px; pointer-events: none; }
 
-        .preview-hero { display: flex; align-items: center; gap: 16px; padding: 14px; border-radius: 14px; background: #f8f8f8; border: 1px solid #ececec; }
-        .preview-thumb { width: 180px; height: 102px; border-radius: 10px; background: #0f0f0f; overflow: hidden; flex: none; display: grid; place-items: center; }
-        .preview-thumb img { width: 100%; height: 100%; object-fit: contain; display: block; }
-        .preview-info { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 6px; }
-
-        .url { margin-top: 6px; font-size: 12px; color: #606060; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .url { margin-top: 6px; font-size: 13px; color: #606060; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-        .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; max-width: 100%; height: 36px; padding: 0 16px; border: 0; border-radius: 18px; background: #f2f2f2; color: #0f0f0f; font: inherit; font-size: 14px; font-weight: 500; cursor: pointer; }
+        .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; max-width: 100%; min-height: 40px; padding: 0 16px; border: 0; border-radius: 20px; background: #f2f2f2; color: #0f0f0f; font: inherit; font-size: 14px; font-weight: 500; cursor: pointer; }
         .btn:hover { background: #e5e5e5; }
         .btn.primary { background: #0f0f0f; color: #fff; }
         .btn.primary:hover { background: #272727; }
         .btn span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .thumb { display: block; width: auto; max-width: 220px; max-height: 200px; object-fit: contain; border-radius: 10px; margin-top: 12px; }
 
+        .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); gap: 12px; }
+        .card { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 10px; border: 1px solid #e5e5e5; border-radius: 12px; }
+        .card:hover { background: #f2f2f2; }
+        .card-media { width: 88px; height: 52px; border-radius: 8px; background: #f4f4f4; display: grid; place-items: center; flex: none; overflow: hidden; }
+        .card-media img { width: 100%; height: 100%; object-fit: contain; display: block; }
+        .card span { min-width: 0; font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
         .muted { color: #606060; }
         .error { display: flex; gap: 10px; padding: 14px; border-radius: 12px; background: #fdecea; color: #a50e0e; overflow-wrap: anywhere; margin-bottom: 12px; }
         .error div { min-width: 0; }
 
-        .backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.5); z-index: 40; }
+        .backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45); z-index: 40; }
         .drawer { position: fixed; top: 0; left: 0; bottom: 0; width: min(340px, 86vw); background: #fff; z-index: 50; display: flex; flex-direction: column; border-right: 1px solid #e5e5e5; transform: translateX(-100%); transition: transform 0.22s ease; }
         .drawer.open { transform: translateX(0); }
         .drawer-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; border-bottom: 1px solid #e5e5e5; }
@@ -519,9 +517,9 @@ UI_TEMPLATE = """
         .drawer-search input { width: 100%; height: 38px; padding: 0 14px; border: 1px solid #ccc; border-radius: 19px; font: inherit; font-size: 14px; outline: none; }
         .drawer-search input:focus { border-color: #065fd4; }
         .room-list { flex: 1; overflow-y: auto; padding: 10px 14px; display: flex; flex-direction: column; gap: 8px; }
-        .room-item { display: flex; align-items: center; gap: 10px; padding: 8px; border: 1px solid #e5e5e5; border-radius: 12px; background: #fff; text-align: left; cursor: pointer; width: 100%; font: inherit; }
+        .room-item { display: flex; align-items: center; gap: 10px; padding: 10px; border: 1px solid #e5e5e5; border-radius: 12px; background: #fff; text-align: left; cursor: pointer; width: 100%; font: inherit; }
         .room-item:hover { background: #f5f5f5; }
-        .room-thumb { width: 72px; height: 42px; border-radius: 8px; background: #0f0f0f; display: grid; place-items: center; flex: none; overflow: hidden; color: #fff; }
+        .room-thumb { width: 64px; height: 40px; border-radius: 8px; background: #f2f2f2; display: grid; place-items: center; flex: none; overflow: hidden; }
         .room-thumb img { width: 100%; height: 100%; object-fit: contain; display: block; }
         .room-item-info { flex: 1; min-width: 0; }
         .room-item-title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -571,17 +569,16 @@ UI_TEMPLATE = """
         }
 
         @media (max-width: 600px) {
-            header { gap: 6px; padding: 8px 10px; }
+            header { gap: 6px; padding: 8px; }
             header .logo b { display: none; }
-            main { padding: 10px 12px 24px; }
-            .yt-grid { padding: 0 12px 24px; gap: 14px 10px; grid-template-columns: repeat(auto-fill, minmax(min(160px, 100%), 1fr)); }
+            main { padding: 10px; }
             h1 { font-size: 17px; }
-            .search button { width: 48px; }
+            .search button { width: 46px; }
             .actions .btn { flex: 1; }
-            .player { border-radius: 0; margin-left: -12px; margin-right: -12px; }
-            .preview-hero { flex-direction: column; align-items: flex-start; padding: 12px; }
-            .preview-thumb { width: 140px; height: 80px; }
+            .player { border-radius: 0; margin-left: -10px; margin-right: -10px; }
             .chat-wrap { height: 280px; }
+            .videos { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+            .video-card img.home-thumb { height: 58px; }
         }
     </style>
 </head>
@@ -690,56 +687,49 @@ UI_TEMPLATE = """
 
     <div id="remoteAudios" hidden></div>
 
-    <header>
-        <button type="button" class="icon-btn" id="openDrawer" aria-label="Rooms menu"><svg><use href="#menu"/></svg></button>
-        {{ logo() }}
-        {% if not home %}
-            {{ searchbar(false) }}
-        {% endif %}
-        <div class="header-room-actions" id="roomHeaderActions" hidden>
-            <button type="button" class="icon-btn" id="openParticipants" aria-label="Participants">
-                <svg><use href="#users"/></svg>
-                <span class="badge" id="memberBadge">1</span>
-            </button>
-            <button type="button" class="icon-btn" id="shareRoomBtn" aria-label="Share room">
-                <svg><use href="#share"/></svg>
-            </button>
-            <button type="button" class="icon-btn danger" id="deleteRoomBtn" aria-label="Delete room" hidden>
-                <svg><use href="#trash"/></svg>
-            </button>
-        </div>
-    </header>
-
     {% if home %}
-        <section class="home-hero">
+        <div class="top-float">
+            <button type="button" class="icon-btn" id="openDrawer" aria-label="Rooms menu"><svg><use href="#menu"/></svg></button>
+        </div>
+        <main class="home">
             {{ logo() }}
             {{ searchbar(true) }}
-        </section>
-        {% if videos %}
-            <section class="yt-grid" aria-label="Videos">
-                {% for v in videos %}
-                    <a class="yt-card" href="/watch?url={{ v.url | urlencode }}" title="{{ v.name }}" data-thumb-url="{{ v.url }}" data-fallback="video">
-                        <div class="yt-thumb-box">
+            {% if videos %}
+                <nav class="videos" aria-label="Videos">
+                    {% for v in videos[:4] %}
+                        <a class="video-card" href="/watch?url={{ v.url | urlencode }}" title="{{ v.name }}" data-thumb-url="{{ v.url }}" data-fallback="video">
                             {% if v.thumb %}
-                                <img src="{{ v.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<svg><use href=&quot;#video&quot;/></svg>'">
+                                <img class="home-thumb" src="{{ v.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<svg><use href=&quot;#video&quot;/></svg>'">
                             {% else %}
                                 <svg><use href="#video"/></svg>
                             {% endif %}
-                        </div>
-                        <div class="yt-card-body">
-                            <div class="yt-avatar"><svg><use href="#play"/></svg></div>
-                            <div class="yt-meta">
-                                <div class="yt-title">{{ v.name }}</div>
-                                <div class="yt-sub">StreamBox</div>
-                            </div>
-                        </div>
-                    </a>
-                {% endfor %}
-            </section>
-        {% else %}
-            <p class="muted" style="text-align:center">Videos could not be loaded from the sitemap.</p>
-        {% endif %}
+                            <span>{{ v.name }}</span>
+                        </a>
+                    {% endfor %}
+                </nav>
+            {% else %}
+                <p class="muted">Videos could not be loaded from the sitemap.</p>
+            {% endif %}
+        </main>
     {% else %}
+        <header>
+            <button type="button" class="icon-btn" id="openDrawer" aria-label="Rooms menu"><svg><use href="#menu"/></svg></button>
+            {{ logo() }}
+            {{ searchbar(false) }}
+            <div class="header-room-actions" id="roomHeaderActions" hidden>
+                <button type="button" class="icon-btn" id="openParticipants" aria-label="Participants">
+                    <svg><use href="#users"/></svg>
+                    <span class="badge" id="memberBadge">1</span>
+                </button>
+                <button type="button" class="icon-btn" id="shareRoomBtn" aria-label="Share room">
+                    <svg><use href="#share"/></svg>
+                </button>
+                <button type="button" class="icon-btn danger" id="deleteRoomBtn" aria-label="Delete room" hidden>
+                    <svg><use href="#trash"/></svg>
+                </button>
+            </div>
+        </header>
+
         <main>
             {% if error %}
                 <div class="error"><svg><use href="#alert"/></svg><div>{{ error }}</div></div>
@@ -764,19 +754,11 @@ UI_TEMPLATE = """
                     </div>
                 {% else %}
                     <div class="player" id="player" hidden></div>
-                    <div class="preview-hero">
-                        {% if data.thumbnail %}
-                            <div class="preview-thumb">
-                                <img src="{{ data.thumbnail }}" alt="" referrerpolicy="no-referrer" onerror="this.parentElement.hidden=true">
-                            </div>
-                        {% endif %}
-                        <div class="preview-info">
-                            <h1 id="mediaTitle">{{ data.title }}</h1>
-                            <div class="actions" id="mediaActions" hidden>
-                                {{ copybutton() }}
-                                <button type="button" class="btn primary" id="openCreateRoom"><svg><use href="#users"/></svg><span>Create Room</span></button>
-                            </div>
-                        </div>
+                    <h1 id="mediaTitle">{{ data.title }}</h1>
+                    {% if data.thumbnail %}<img src="{{ data.thumbnail }}" class="thumb" alt="" referrerpolicy="no-referrer">{% endif %}
+                    <div class="actions" id="mediaActions" hidden>
+                        {{ copybutton() }}
+                        <button type="button" class="btn primary" id="openCreateRoom"><svg><use href="#users"/></svg><span>Create Room</span></button>
                     </div>
                 {% endif %}
 
@@ -803,24 +785,18 @@ UI_TEMPLATE = """
                     {% endif %}
 
                     {% if data.other_links %}
-                        <h2>Related Links</h2>
-                        <div class="yt-grid" style="padding:0">
+                        <h2>Page links</h2>
+                        <div class="grid">
                             {% for link in data.other_links %}
-                                <a class="yt-card" href="/watch?url={{ link.href | urlencode }}" title="{{ link.text }}" data-thumb-url="{{ link.href }}" data-fallback="link">
-                                    <div class="yt-thumb-box">
+                                <a class="card" href="/watch?url={{ link.href | urlencode }}" title="{{ link.text }}" data-thumb-url="{{ link.href }}" data-fallback="link">
+                                    <div class="card-media">
                                         {% if link.thumb %}
                                             <img src="{{ link.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<svg><use href=&quot;#link&quot;/></svg>'">
                                         {% else %}
                                             <svg><use href="#link"/></svg>
                                         {% endif %}
                                     </div>
-                                    <div class="yt-card-body">
-                                        <div class="yt-avatar"><svg><use href="#link"/></svg></div>
-                                        <div class="yt-meta">
-                                            <div class="yt-title">{{ link.text }}</div>
-                                            <div class="yt-sub">Page link</div>
-                                        </div>
-                                    </div>
+                                    <span>{{ link.text }}</span>
                                 </a>
                             {% endfor %}
                         </div>
@@ -830,31 +806,25 @@ UI_TEMPLATE = """
 
             {% if results is not none %}
                 <h2>Results ({{ total }})</h2>
-                <p class="muted" style="margin-bottom:14px">Searched {{ indexed }} URLs{% if failed %}. {{ failed }} sitemap files could not be loaded, check the terminal{% endif %}.</p>
-                <div class="yt-grid" style="padding:0">
+                <p class="muted" style="margin-bottom:12px">Searched {{ indexed }} URLs{% if failed %}. {{ failed }} sitemap files could not be loaded, check the terminal{% endif %}.</p>
+                <div class="grid">
                     {% for item in results %}
-                        <a class="yt-card" href="/watch?url={{ item.url | urlencode }}" title="{{ item.title }}" data-thumb-url="{{ item.url }}" data-fallback="play">
-                            <div class="yt-thumb-box">
+                        <a class="card" href="/watch?url={{ item.url | urlencode }}" title="{{ item.title }}" data-thumb-url="{{ item.url }}" data-fallback="play">
+                            <div class="card-media">
                                 {% if item.thumb %}
                                     <img src="{{ item.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<svg><use href=&quot;#play&quot;/></svg>'">
                                 {% else %}
                                     <svg><use href="#play"/></svg>
                                 {% endif %}
                             </div>
-                            <div class="yt-card-body">
-                                <div class="yt-avatar"><svg><use href="#play"/></svg></div>
-                                <div class="yt-meta">
-                                    <div class="yt-title">{{ item.title }}</div>
-                                    <div class="yt-sub">StreamBox</div>
-                                </div>
-                            </div>
+                            <span>{{ item.title }}</span>
                         </a>
                     {% else %}
                         <p class="muted">No results. Try a different keyword.</p>
                     {% endfor %}
                 </div>
                 {% if pages > 1 %}
-                    <div class="actions" style="justify-content:center; align-items:center; margin-top:20px">
+                    <div class="actions" style="justify-content:center; align-items:center">
                         {% if page > 1 %}<a class="btn" href="/?{{ nav }}&page={{ page - 1 }}">Previous</a>{% endif %}
                         <span class="muted">{{ page }} / {{ pages }}</span>
                         {% if page < pages %}<a class="btn" href="/?{{ nav }}&page={{ page + 1 }}">Next</a>{% endif %}
@@ -1014,8 +984,7 @@ UI_TEMPLATE = """
             if (!cards.length) return;
             const loadThumb = async (card) => {
                 const target = card.dataset.thumbUrl;
-                const holder = card.querySelector(".yt-thumb-box");
-                if (!target || !holder || holder.querySelector("img")) return;
+                if (!target || card.querySelector("img")) return;
                 try {
                     const res = await fetch("/thumb?url=" + encodeURIComponent(target));
                     const json = await res.json();
@@ -1025,8 +994,17 @@ UI_TEMPLATE = """
                     img.src = json.thumb;
                     img.alt = "";
                     img.setAttribute("referrerpolicy", "no-referrer");
-                    img.onerror = () => { holder.innerHTML = `<svg><use href="#${fallback}"/></svg>`; };
-                    holder.replaceChildren(img);
+                    if (card.classList.contains("video-card")) {
+                        img.className = "home-thumb";
+                        img.onerror = () => { img.outerHTML = `<svg><use href="#${fallback}"/></svg>`; };
+                        const oldSvg = card.querySelector("svg");
+                        if (oldSvg) oldSvg.replaceWith(img);
+                    } else {
+                        const holder = card.querySelector(".card-media");
+                        if (!holder) return;
+                        img.onerror = () => { holder.innerHTML = `<svg><use href="#${fallback}"/></svg>`; };
+                        holder.replaceChildren(img);
+                    }
                 } catch (e) {}
             };
 
@@ -1038,10 +1016,9 @@ UI_TEMPLATE = """
                             loadThumb(entry.target);
                         }
                     });
-                }, { rootMargin: "160px" });
+                }, { rootMargin: "150px" });
                 cards.forEach((c) => {
-                    const holder = c.querySelector(".yt-thumb-box");
-                    if (holder && !holder.querySelector("img")) obs.observe(c);
+                    if (!c.querySelector("img")) obs.observe(c);
                 });
             }
         })();
@@ -1073,19 +1050,16 @@ UI_TEMPLATE = """
                     a.className = "suggest-item";
                     a.href = "/watch?url=" + encodeURIComponent(item.url);
                     a.title = item.title;
-                    const thumbWrap = document.createElement("div");
-                    thumbWrap.className = "suggest-thumb";
                     if (item.thumb) {
                         const img = document.createElement("img");
                         img.src = item.thumb;
                         img.alt = "";
                         img.setAttribute("referrerpolicy", "no-referrer");
-                        img.onerror = () => { thumbWrap.innerHTML = '<svg><use href="#play"/></svg>'; };
-                        thumbWrap.appendChild(img);
+                        img.onerror = () => { img.outerHTML = '<svg><use href="#play"/></svg>'; };
+                        a.appendChild(img);
                     } else {
-                        thumbWrap.innerHTML = '<svg><use href="#play"/></svg>';
+                        a.insertAdjacentHTML("beforeend", '<svg><use href="#play"/></svg>');
                     }
-                    a.appendChild(thumbWrap);
                     const span = document.createElement("span");
                     span.textContent = item.title;
                     a.appendChild(span);
