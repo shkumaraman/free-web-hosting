@@ -223,9 +223,7 @@ def search_urls(query, skip_pages=False, limit=None):
     for pos, url in enumerate(SITEMAP_CACHE["urls"]):
         if skip_pages and (not urlparse(url).path.strip("/") or SKIP_PAGES.search(url)):
             continue
-        key = index.get(url)
-        if key is None:
-            key = url_key(url)
+        key = index.get(url) or url_key(url)
         title = norm(TITLE_CACHE.get(url, ""))
         text = f"{key} {title}"
         if not all(t in text for t in tokens):
@@ -238,30 +236,31 @@ def search_urls(query, skip_pages=False, limit=None):
     return found[:limit] if limit else found
 
 
+def fetch_page_meta(url, max_bytes=262144):
+    resp = safe_get(requests, url, headers=HEADERS, timeout=8, stream=True)
+    try:
+        if "text/html" in resp.headers.get("Content-Type", "").lower():
+            soup = BeautifulSoup(read_html(resp, max_bytes), "html.parser")
+            if resp.ok:
+                if not TITLE_CACHE.get(url) and soup.title and soup.title.string:
+                    t = clean_text(soup.title.string)
+                    if t:
+                        TITLE_CACHE[url] = t
+                if url not in THUMB_CACHE:
+                    THUMB_CACHE[url] = extract_thumbnail(soup, resp.url)
+    finally:
+        resp.close()
+
+
 def page_card(url):
-    name = TITLE_CACHE.get(url, "")
-    thumb = THUMB_CACHE.get(url)
-    if not name or thumb is None:
+    if not TITLE_CACHE.get(url) or url not in THUMB_CACHE:
         try:
-            resp = safe_get(requests, url, headers=HEADERS, timeout=8, stream=True)
-            try:
-                if "text/html" in resp.headers.get("Content-Type", "").lower():
-                    soup = BeautifulSoup(read_html(resp, 262144), "html.parser")
-                    if resp.ok:
-                        if not name and soup.title and soup.title.string:
-                            name = clean_text(soup.title.string)
-                            if name:
-                                TITLE_CACHE[url] = name
-                        if thumb is None:
-                            thumb = extract_thumbnail(soup, resp.url)
-                            THUMB_CACHE[url] = thumb
-            finally:
-                resp.close()
+            fetch_page_meta(url)
         except Exception as e:
             print(f"Page error ({url}): {e}")
     return {
         "url": url,
-        "name": name or slug_name(url),
+        "name": TITLE_CACHE.get(url) or slug_name(url),
         "thumb": THUMB_CACHE.get(url) or None,
     }
 
@@ -285,31 +284,24 @@ def home_videos():
 
 def extract_verified_links(html, base_url):
     verified_links = set()
-    patterns = [
+    normalized = html.replace("\\/", "/")
+    for pat in (
         r'https?://[^\s"\'<>\\]+?/verified/[^\s"\'<>\\]+',
         r'["\'](/verified/[^\s"\'<>\\]+)["\']',
-    ]
-    normalized = html.replace("\\/", "/")
-
-    for pat in patterns:
+    ):
         for m in re.findall(pat, normalized, re.IGNORECASE):
             verified_links.add(urljoin(base_url, m.strip()))
 
     soup = BeautifulSoup(html, "html.parser")
     for tag in soup.find_all(True):
         for attr_val in tag.attrs.values():
-            val_str = (
-                " ".join(attr_val)
-                if isinstance(attr_val, list)
-                else str(attr_val)
-            )
+            val_str = " ".join(attr_val) if isinstance(attr_val, list) else str(attr_val)
             if "/verified/" in val_str:
                 for f in re.findall(
                     r'(?:https?://[^\s"\'<>\\]+)?/verified/[^\s"\'<>\\]+',
                     val_str,
                 ):
                     verified_links.add(urljoin(base_url, f))
-
     return sorted(verified_links)
 
 
@@ -319,14 +311,11 @@ def extract_touch_links(soup, base_url):
     for box in soup.find_all("div", class_="touch"):
         size = ""
         tag = box.find("small") or box.find("span")
-        if tag:
-            m = SIZE_RE.search(tag.get_text(" ", strip=True))
-            if m:
-                size = m.group(1)
-        if not size:
+        m = SIZE_RE.search(tag.get_text(" ", strip=True)) if tag else None
+        if not m:
             m = SIZE_RE.search(box.get_text(" ", strip=True))
-            if m:
-                size = m.group(1)
+        if m:
+            size = m.group(1)
         for a in box.find_all("a", href=True):
             href = urljoin(base_url, a["href"].strip()).split("#")[0]
             if not is_web_url(href) or href in seen or JUNK_URL.search(href):
@@ -370,19 +359,12 @@ def resolve_page_or_media(target_url):
         )
 
         if is_direct_media:
-            is_audio = "audio/" in content_type or path.endswith(
-                (".mp3", ".m4a")
-            )
+            is_audio = "audio/" in content_type or path.endswith((".mp3", ".m4a"))
             return {
                 "page_url": target_url,
                 "media_kind": "audio" if is_audio else "video",
                 "stream_url": final_url,
-                "title": (
-                    clean_text(
-                        unquote(os.path.basename(urlparse(final_url).path))
-                    )
-                    or "Resolved Media"
-                ),
+                "title": clean_text(unquote(os.path.basename(urlparse(final_url).path))) or "Resolved Media",
                 "thumbnail": None,
                 "verified_servers": [],
                 "touch_links": [],
@@ -470,9 +452,7 @@ def resolve_page_or_media(target_url):
 
 def ensure_host(room):
     active_pids = set(room["members"].keys())
-    if any(
-        u["host"] and u["pid"] in active_pids for u in room["users"].values()
-    ):
+    if any(u["host"] and u["pid"] in active_pids for u in room["users"].values()):
         return True
     for u in room["users"].values():
         u["host"] = False
@@ -521,7 +501,7 @@ UI_TEMPLATE = """
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; }
         html { -webkit-text-size-adjust: 100%; }
-        body { font-family: Roboto, system-ui, -apple-system, "Segoe UI", sans-serif; background: #fff; color: #0f0f0f; min-height: 100vh; min-height: 100dvh; overflow-x: hidden; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+        body { font-family: Roboto, system-ui, -apple-system, "Segoe UI", sans-serif; background: #fff; color: #0f0f0f; min-height: 100dvh; overflow-x: hidden; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
         a { text-decoration: none; color: inherit; }
         svg { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
         :focus-visible { outline: 2px solid #065fd4; outline-offset: 2px; }
@@ -552,7 +532,7 @@ UI_TEMPLATE = """
 
         .top-float { position: fixed; top: calc(10px + env(safe-area-inset-top)); left: calc(12px + env(safe-area-inset-left)); z-index: 15; }
 
-        .home { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; padding: 0 16px 8vh; }
+        .home { min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; padding: 0 16px 8vh; }
         .home .logo { font-size: 34px; }
         .home .logo svg { width: 48px; height: 48px; }
         .home .search { height: 48px; }
@@ -591,10 +571,10 @@ UI_TEMPLATE = """
         .tap-btn svg { width: 34px; height: 34px; fill: #0f0f0f; stroke: #0f0f0f; margin-left: 4px; }
 
         .touch-list { display: flex; flex-direction: column; gap: 10px; }
-        .touch-link { display: flex; align-items: center; gap: 14px; min-width: 0; padding: 12px 14px; border-radius: 14px; background: #0f0f0f; color: #fff; transition: background 0.15s ease, transform 0.15s ease; }
+        .touch-link { display: flex; align-items: center; gap: 14px; min-width: 0; padding: 12px 14px; border-radius: 14px; background: #0f0f0f; color: #fff; transition: background 0.15s ease, transform 0.15s ease; -webkit-tap-highlight-color: transparent; outline: none; }
         .touch-link:hover { background: #272727; }
         .touch-link:active { transform: scale(0.99); }
-        .touch-link:focus-visible { outline: 3px solid #065fd4; outline-offset: 3px; }
+        .touch-link:focus, .touch-link:focus-visible { outline: none; }
         .touch-play { width: 44px; height: 44px; flex: none; border-radius: 50%; background: #fff; display: grid; place-items: center; }
         .touch-play svg { width: 20px; height: 20px; fill: #0f0f0f; stroke: #0f0f0f; margin-left: 2px; }
         .touch-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
@@ -708,10 +688,8 @@ UI_TEMPLATE = """
         <symbol id="close" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
         <symbol id="search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></symbol>
         <symbol id="play" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></symbol>
-        <symbol id="video" viewBox="0 0 24 24"><rect x="2" y="5" width="14" height="14" rx="3"/><path d="m16 10 6-3.5v11L16 14"/></symbol>
         <symbol id="copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a1 1 0 0 1 1-1h10"/></symbol>
         <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 21h16"/></symbol>
-        <symbol id="link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1 1"/><path d="M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1-1"/></symbol>
         <symbol id="alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4h.01"/></symbol>
         <symbol id="users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
         <symbol id="kick" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><path d="m17 8 5 5m0-5-5 5"/></symbol>
@@ -816,7 +794,7 @@ UI_TEMPLATE = """
             {% if videos %}
                 <nav class="videos" aria-label="Videos">
                     {% for v in videos[:4] %}
-                        <a class="video-card" href="/watch?url={{ v.url | urlencode }}" title="{{ v.name }}" data-thumb-url="{{ v.url }}" data-fallback="video">
+                        <a class="video-card" href="/watch?url={{ v.url | urlencode }}" title="{{ v.name }}" data-thumb-url="{{ v.url }}">
                             {% if v.thumb %}
                                 <img class="home-thumb" src="{{ v.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<div class=&quot;home-fallback&quot;><svg><use href=&quot;#play&quot;/></svg></div>'">
                             {% else %}
@@ -923,7 +901,7 @@ UI_TEMPLATE = """
                         <h2>Page links</h2>
                         <div class="grid">
                             {% for link in data.other_links %}
-                                <a class="card" href="/watch?url={{ link.href | urlencode }}" title="{{ link.text }}" data-thumb-url="{{ link.href }}" data-fallback="play">
+                                <a class="card" href="/watch?url={{ link.href | urlencode }}" title="{{ link.text }}" data-thumb-url="{{ link.href }}">
                                     <div class="card-media">
                                         {% if link.thumb %}
                                             <img src="{{ link.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<svg><use href=&quot;#play&quot;/></svg>'">
@@ -944,7 +922,7 @@ UI_TEMPLATE = """
                 <p class="muted" style="margin-bottom:12px">Searched {{ indexed }} URLs{% if failed %}. {{ failed }} sitemap files could not be loaded, check the terminal{% endif %}.</p>
                 <div class="grid">
                     {% for item in results %}
-                        <a class="card" href="/watch?url={{ item.url | urlencode }}" title="{{ item.title }}" data-thumb-url="{{ item.url }}" data-fallback="play">
+                        <a class="card" href="/watch?url={{ item.url | urlencode }}" title="{{ item.title }}" data-thumb-url="{{ item.url }}">
                             <div class="card-media">
                                 {% if item.thumb %}
                                     <img src="{{ item.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<svg><use href=&quot;#play&quot;/></svg>'">
@@ -973,7 +951,8 @@ UI_TEMPLATE = """
         const PAGE_DATA = {{ data | tojson if data else 'null' }};
         const INIT_ROOM = {{ room_info | tojson if room_info else 'null' }};
 
-        const player = document.getElementById("player");
+        const $ = (id) => document.getElementById(id);
+        const player = $("player");
         const servers = document.querySelectorAll(".server");
         let latest = 0;
         let hlsInstance = null;
@@ -1025,11 +1004,11 @@ UI_TEMPLATE = """
         }
 
         function getMediaEl() {
-            return document.getElementById("mediaEl");
+            return $("mediaEl");
         }
 
         function showTapToPlay(err) {
-            if (!err || err.name !== "NotAllowedError" || document.getElementById("tapPlay")) return;
+            if (!err || err.name !== "NotAllowedError" || $("tapPlay")) return;
             const inPlayer = player && !player.hidden;
             const overlay = document.createElement("div");
             overlay.id = "tapPlay";
@@ -1085,10 +1064,10 @@ UI_TEMPLATE = """
             player.hidden = false;
             media.play().catch(showTapToPlay);
             bindHostMediaEvents(media);
-            const mediaActs = document.getElementById("mediaActions");
+            const mediaActs = $("mediaActions");
             if (mediaActs && !roomState.id) mediaActs.hidden = false;
-            const url = document.getElementById("url");
-            const download = document.getElementById("download");
+            const url = $("url");
+            const download = $("download");
             if (url) url.textContent = url.title = data.stream_url;
             if (download) download.href = data.stream_url;
             if (PAGE_DATA) {
@@ -1097,7 +1076,7 @@ UI_TEMPLATE = """
             }
         }
 
-        const copy = document.getElementById("copy");
+        const copy = $("copy");
         if (copy) {
             copy.addEventListener("click", async () => {
                 const link = window.location.href;
@@ -1146,7 +1125,7 @@ UI_TEMPLATE = """
         });
 
         (function initTouchLinks() {
-            const list = document.getElementById("touchList");
+            const list = $("touchList");
             if (!list) return;
             const links = Array.from(list.querySelectorAll(".touch-link"));
             if (!links.length) return;
@@ -1158,7 +1137,7 @@ UI_TEMPLATE = """
                 const next = e.key === "ArrowDown" ? Math.min(idx + 1, links.length - 1) : Math.max(idx - 1, 0);
                 links[next].focus();
             });
-            if (!INIT_ROOM && !document.getElementById("tapPlay")) {
+            if (!INIT_ROOM && !$("tapPlay")) {
                 links[0].focus({ preventScroll: true });
             }
         })();
@@ -1172,7 +1151,6 @@ UI_TEMPLATE = """
                 queueThumb(async () => {
                     const thumb = await fetchThumb(target);
                     if (!thumb) return;
-                    const fallback = card.dataset.fallback || "play";
                     const img = document.createElement("img");
                     img.src = thumb;
                     img.alt = "";
@@ -1185,7 +1163,7 @@ UI_TEMPLATE = """
                     } else {
                         const holder = card.querySelector(".card-media");
                         if (!holder) return;
-                        img.onerror = () => { holder.innerHTML = `<svg><use href="#${fallback}"/></svg>`; };
+                        img.onerror = () => { holder.innerHTML = '<svg><use href="#play"/></svg>'; };
                         holder.replaceChildren(img);
                     }
                 });
@@ -1209,9 +1187,9 @@ UI_TEMPLATE = """
         })();
 
         (function initSearchSuggest() {
-            const input = document.getElementById("searchInput");
-            const box = document.getElementById("suggestBox");
-            const wrap = document.getElementById("searchWrap");
+            const input = $("searchInput");
+            const box = $("suggestBox");
+            const wrap = $("searchWrap");
             if (!input || !box || !wrap) return;
 
             let timer = null;
@@ -1351,16 +1329,13 @@ UI_TEMPLATE = """
             });
         })();
 
-        const backdrop = document.getElementById("backdrop");
-        const drawer = document.getElementById("drawer");
-        const openDrawerBtn = document.getElementById("openDrawer");
-        const closeDrawerBtn = document.getElementById("closeDrawer");
-        const roomSearch = document.getElementById("roomSearch");
-        const roomListEl = document.getElementById("roomList");
-
-        const createModal = document.getElementById("createModal");
-        const joinModal = document.getElementById("joinModal");
-        const participantsSheet = document.getElementById("participantsSheet");
+        const backdrop = $("backdrop");
+        const drawer = $("drawer");
+        const roomSearch = $("roomSearch");
+        const roomListEl = $("roomList");
+        const createModal = $("createModal");
+        const joinModal = $("joinModal");
+        const participantsSheet = $("participantsSheet");
 
         let cachedRooms = [];
         let pendingJoinRoom = null;
@@ -1394,15 +1369,15 @@ UI_TEMPLATE = """
 
         backdrop.addEventListener("click", closeAllOverlays);
 
-        function openDrawer() {
-            closeAllOverlays();
-            backdrop.hidden = false;
-            drawer.classList.add("open");
-            loadRooms();
+        if ($("openDrawer")) {
+            $("openDrawer").addEventListener("click", () => {
+                closeAllOverlays();
+                backdrop.hidden = false;
+                drawer.classList.add("open");
+                loadRooms();
+            });
         }
-
-        if (openDrawerBtn) openDrawerBtn.addEventListener("click", openDrawer);
-        if (closeDrawerBtn) closeDrawerBtn.addEventListener("click", closeAllOverlays);
+        if ($("closeDrawer")) $("closeDrawer").addEventListener("click", closeAllOverlays);
 
         async function loadRooms() {
             try {
@@ -1456,28 +1431,24 @@ UI_TEMPLATE = """
 
         roomSearch.addEventListener("input", renderRoomList);
 
-        const openCreateBtn = document.getElementById("openCreateRoom");
-        const createForm = document.getElementById("createForm");
-        const cancelCreateBtn = document.getElementById("cancelCreate");
-
-        if (openCreateBtn) {
-            openCreateBtn.addEventListener("click", () => {
+        if ($("openCreateRoom")) {
+            $("openCreateRoom").addEventListener("click", () => {
                 closeAllOverlays();
-                document.getElementById("createNick").value = roomState.nick;
-                document.getElementById("createPass").value = "";
+                $("createNick").value = roomState.nick;
+                $("createPass").value = "";
                 backdrop.hidden = false;
                 createModal.hidden = false;
-                document.getElementById("createNick").focus();
+                $("createNick").focus();
             });
         }
 
-        if (cancelCreateBtn) cancelCreateBtn.addEventListener("click", closeAllOverlays);
+        if ($("cancelCreate")) $("cancelCreate").addEventListener("click", closeAllOverlays);
 
-        if (createForm) {
-            createForm.addEventListener("submit", async (e) => {
+        if ($("createForm")) {
+            $("createForm").addEventListener("submit", async (e) => {
                 e.preventDefault();
-                const nick = document.getElementById("createNick").value.trim();
-                const password = document.getElementById("createPass").value;
+                const nick = $("createNick").value.trim();
+                const password = $("createPass").value;
                 if (!nick) return;
                 roomState.nick = nick;
                 localStorage.setItem("sb_nick", nick);
@@ -1489,11 +1460,9 @@ UI_TEMPLATE = """
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({
                             title: PAGE_DATA ? PAGE_DATA.title : "Watch Room",
-                            page_url: PAGE_DATA ? PAGE_DATA.page_url : window.location.href,
                             stream_url: PAGE_DATA ? PAGE_DATA.stream_url : null,
                             media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video",
                             thumbnail: PAGE_DATA ? PAGE_DATA.thumbnail : null,
-                            verified_servers: PAGE_DATA ? PAGE_DATA.verified_servers : [],
                             host_name: nick,
                             password: password,
                             playing: m ? !m.paused : true,
@@ -1513,27 +1482,22 @@ UI_TEMPLATE = """
             });
         }
 
-        const joinForm = document.getElementById("joinForm");
-        const cancelJoinBtn = document.getElementById("cancelJoin");
-
         function openJoinModal(roomObj) {
             closeAllOverlays();
             pendingJoinRoom = roomObj;
-            document.getElementById("joinTitle").textContent = "Join: " + roomObj.title;
-            document.getElementById("joinNick").value = roomState.nick;
-            const passField = document.getElementById("joinPassField");
-            const passInput = document.getElementById("joinPass");
+            $("joinTitle").textContent = "Join: " + roomObj.title;
+            $("joinNick").value = roomState.nick;
+            const passInput = $("joinPass");
             passInput.value = "";
-            passField.hidden = !roomObj.has_password;
+            $("joinPassField").hidden = !roomObj.has_password;
             passInput.required = !!roomObj.has_password;
-            const err = document.getElementById("joinError");
-            err.hidden = true;
+            $("joinError").hidden = true;
             backdrop.hidden = false;
             joinModal.hidden = false;
-            document.getElementById("joinNick").focus();
+            $("joinNick").focus();
         }
 
-        if (cancelJoinBtn) cancelJoinBtn.addEventListener("click", closeAllOverlays);
+        if ($("cancelJoin")) $("cancelJoin").addEventListener("click", closeAllOverlays);
 
         function savedToken(id) {
             try { return sessionStorage.getItem("sb_room_" + id) || ""; } catch (e) { return ""; }
@@ -1556,16 +1520,16 @@ UI_TEMPLATE = """
             }
         }
 
-        if (joinForm) {
-            joinForm.addEventListener("submit", async (e) => {
+        if ($("joinForm")) {
+            $("joinForm").addEventListener("submit", async (e) => {
                 e.preventDefault();
                 if (!pendingJoinRoom) return;
-                const nick = document.getElementById("joinNick").value.trim();
+                const nick = $("joinNick").value.trim();
                 if (!nick) return;
                 roomState.nick = nick;
                 localStorage.setItem("sb_nick", nick);
-                const message = await joinRoom(pendingJoinRoom.id, nick, document.getElementById("joinPass").value);
-                const err = document.getElementById("joinError");
+                const message = await joinRoom(pendingJoinRoom.id, nick, $("joinPass").value);
+                const err = $("joinError");
                 err.textContent = message;
                 err.hidden = !message;
             });
@@ -1603,16 +1567,16 @@ UI_TEMPLATE = """
             urlObj.searchParams.set("room", room.id);
             history.replaceState(null, "", urlObj.toString());
 
-            document.getElementById("roomHeaderActions").hidden = false;
-            document.getElementById("deleteRoomBtn").hidden = !isHost;
-            const normalOpts = document.getElementById("normalOptions");
+            $("roomHeaderActions").hidden = false;
+            $("deleteRoomBtn").hidden = !isHost;
+            const normalOpts = $("normalOptions");
             if (normalOpts) normalOpts.hidden = true;
-            const mediaActs = document.getElementById("mediaActions");
+            const mediaActs = $("mediaActions");
             if (mediaActs) mediaActs.hidden = true;
-            const chatSec = document.getElementById("roomChatSection");
+            const chatSec = $("roomChatSection");
             if (chatSec) chatSec.hidden = false;
 
-            const pill = document.getElementById("syncPill");
+            const pill = $("syncPill");
             if (pill) {
                 pill.hidden = false;
                 pill.textContent = isHost ? "Hosting" : "Synced";
@@ -1638,7 +1602,7 @@ UI_TEMPLATE = """
             roomState.isHost = false;
             Object.values(roomState.peers).forEach((pc) => pc.close());
             roomState.peers = {};
-            document.getElementById("remoteAudios").replaceChildren();
+            $("remoteAudios").replaceChildren();
 
             if (roomState.localStream) {
                 roomState.localStream.getTracks().forEach((t) => t.stop());
@@ -1651,16 +1615,16 @@ UI_TEMPLATE = """
             urlObj.searchParams.delete("room");
             history.replaceState(null, "", urlObj.toString());
 
-            document.getElementById("roomHeaderActions").hidden = true;
-            const normalOpts = document.getElementById("normalOptions");
+            $("roomHeaderActions").hidden = true;
+            const normalOpts = $("normalOptions");
             if (normalOpts) normalOpts.hidden = false;
-            const mediaActs = document.getElementById("mediaActions");
+            const mediaActs = $("mediaActions");
             if (mediaActs) mediaActs.hidden = !(PAGE_DATA && PAGE_DATA.stream_url);
-            const chatSec = document.getElementById("roomChatSection");
+            const chatSec = $("roomChatSection");
             if (chatSec) chatSec.hidden = true;
-            const pill = document.getElementById("syncPill");
+            const pill = $("syncPill");
             if (pill) pill.hidden = true;
-            const tap = document.getElementById("tapPlay");
+            const tap = $("tapPlay");
             if (tap) tap.remove();
 
             if (alertMsg) alert(alertMsg);
@@ -1683,31 +1647,33 @@ UI_TEMPLATE = """
             });
         }
 
+        function currentHostState() {
+            const m = getMediaEl();
+            return {
+                playing: m ? !m.paused : true,
+                time: m ? m.currentTime : 0,
+                stream_url: PAGE_DATA ? PAGE_DATA.stream_url : null,
+                media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video",
+                thumbnail: PAGE_DATA ? PAGE_DATA.thumbnail : null
+            };
+        }
+
         function pushHostControl(force) {
             if (!roomState.id || !roomState.isHost || !roomState.hostReady) return;
-            const m = getMediaEl();
             fetch("/api/rooms/" + encodeURIComponent(roomState.id) + "/sync", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     token: roomState.token,
-                    name: roomState.nick,
                     mic: roomState.micOn,
                     last_msg_id: roomState.lastMsgId,
-                    host_state: force ? {
-                        playing: m ? !m.paused : true,
-                        time: m ? m.currentTime : 0,
-                        stream_url: PAGE_DATA ? PAGE_DATA.stream_url : null,
-                        media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video",
-                        thumbnail: PAGE_DATA ? PAGE_DATA.thumbnail : null
-                    } : null
+                    host_state: force ? currentHostState() : null
                 })
             }).catch(() => {});
         }
 
         async function syncRoomTick() {
             if (!roomState.id) return;
-            const m = getMediaEl();
             const msgsToSend = roomState.outboxMsgs.splice(0);
             const sigsToSend = roomState.outboxSignals.splice(0);
 
@@ -1717,18 +1683,11 @@ UI_TEMPLATE = """
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({
                         token: roomState.token,
-                        name: roomState.nick,
                         mic: roomState.micOn,
                         last_msg_id: roomState.lastMsgId,
                         messages: msgsToSend,
                         signals: sigsToSend,
-                        host_state: roomState.isHost && roomState.hostReady ? {
-                            playing: m ? !m.paused : true,
-                            time: m ? m.currentTime : 0,
-                            stream_url: PAGE_DATA ? PAGE_DATA.stream_url : null,
-                            media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video",
-                            thumbnail: PAGE_DATA ? PAGE_DATA.thumbnail : null
-                        } : null
+                        host_state: roomState.isHost && roomState.hostReady ? currentHostState() : null
                     })
                 });
                 const data = await res.json();
@@ -1804,26 +1763,25 @@ UI_TEMPLATE = """
             if (me && me.is_host && !roomState.isHost) {
                 roomState.isHost = true;
                 roomState.hostReady = true;
-                document.getElementById("deleteRoomBtn").hidden = false;
-                const pill = document.getElementById("syncPill");
+                $("deleteRoomBtn").hidden = false;
+                const pill = $("syncPill");
                 if (pill) pill.textContent = "Hosting";
             }
 
-            document.getElementById("memberBadge").textContent = entries.length;
-            document.getElementById("sheetTitle").textContent = "Participants (" + entries.length + ")";
+            $("memberBadge").textContent = entries.length;
+            $("sheetTitle").textContent = "Participants (" + entries.length + ")";
 
-            const list = document.getElementById("participantsList");
+            const list = $("participantsList");
             list.replaceChildren();
             entries.forEach(([pid, info]) => {
                 const row = document.createElement("div");
                 row.className = "member-row";
-                const isHostMember = info.is_host;
                 const canKick = roomState.isHost && pid !== roomState.peerId;
                 row.innerHTML = `
                     <span class="member-name">${escapeHtml(info.name)} ${pid === roomState.peerId ? "(You)" : ""}</span>
                     <div class="member-tags">
                         ${info.mic ? '<span>Mic On</span>' : '<span>Muted</span>'}
-                        ${isHostMember ? '<span class="tag-host">Host</span>' : ''}
+                        ${info.is_host ? '<span class="tag-host">Host</span>' : ''}
                         ${canKick ? '<button type="button" class="kick-btn" aria-label="Kick" title="Kick"><svg><use href="#kick"/></svg></button>' : ''}
                     </div>
                 `;
@@ -1841,7 +1799,7 @@ UI_TEMPLATE = """
                 if (!members[pid]) {
                     roomState.peers[pid].close();
                     delete roomState.peers[pid];
-                    const a = document.getElementById("audio_" + pid);
+                    const a = $("audio_" + pid);
                     if (a) a.remove();
                 }
             });
@@ -1849,7 +1807,7 @@ UI_TEMPLATE = """
 
         function renderMessages(msgs) {
             if (!msgs.length) return;
-            const box = document.getElementById("chatMessages");
+            const box = $("chatMessages");
             msgs.forEach((m) => {
                 if (m.id <= roomState.lastMsgId) return;
                 roomState.lastMsgId = m.id;
@@ -1866,11 +1824,10 @@ UI_TEMPLATE = """
             box.scrollTop = box.scrollHeight;
         }
 
-        const chatForm = document.getElementById("chatForm");
-        if (chatForm) {
-            chatForm.addEventListener("submit", (e) => {
+        if ($("chatForm")) {
+            $("chatForm").addEventListener("submit", (e) => {
                 e.preventDefault();
-                const input = document.getElementById("chatInput");
+                const input = $("chatInput");
                 const text = input.value.trim();
                 if (!text || !roomState.id) return;
                 input.value = "";
@@ -1879,8 +1836,8 @@ UI_TEMPLATE = """
             });
         }
 
-        const micBtn = document.getElementById("micBtn");
-        const speakerBtn = document.getElementById("speakerBtn");
+        const micBtn = $("micBtn");
+        const speakerBtn = $("speakerBtn");
 
         function updateAvButtons() {
             if (!micBtn || !speakerBtn) return;
@@ -1942,12 +1899,12 @@ UI_TEMPLATE = """
             };
 
             pc.ontrack = (e) => {
-                let audio = document.getElementById("audio_" + remoteId);
+                let audio = $("audio_" + remoteId);
                 if (!audio) {
                     audio = document.createElement("audio");
                     audio.id = "audio_" + remoteId;
                     audio.autoplay = true;
-                    document.getElementById("remoteAudios").appendChild(audio);
+                    $("remoteAudios").appendChild(audio);
                 }
                 audio.srcObject = new MediaStream([e.track]);
                 audio.muted = !roomState.speakerOn;
@@ -1988,22 +1945,17 @@ UI_TEMPLATE = """
             }
         }
 
-        const openParticipantsBtn = document.getElementById("openParticipants");
-        const closeSheetBtn = document.getElementById("closeSheet");
-        const shareRoomBtn = document.getElementById("shareRoomBtn");
-        const deleteRoomBtn = document.getElementById("deleteRoomBtn");
-
-        if (openParticipantsBtn) {
-            openParticipantsBtn.addEventListener("click", () => {
+        if ($("openParticipants")) {
+            $("openParticipants").addEventListener("click", () => {
                 closeAllOverlays();
                 backdrop.hidden = false;
                 participantsSheet.classList.add("open");
             });
         }
-        if (closeSheetBtn) closeSheetBtn.addEventListener("click", closeAllOverlays);
+        if ($("closeSheet")) $("closeSheet").addEventListener("click", closeAllOverlays);
 
-        if (shareRoomBtn) {
-            shareRoomBtn.addEventListener("click", async () => {
+        if ($("shareRoomBtn")) {
+            $("shareRoomBtn").addEventListener("click", async () => {
                 const shareUrl = window.location.origin + "/watch?room=" + encodeURIComponent(roomState.id);
                 if (navigator.share) {
                     try {
@@ -2020,8 +1972,8 @@ UI_TEMPLATE = """
             });
         }
 
-        if (deleteRoomBtn) {
-            deleteRoomBtn.addEventListener("click", async () => {
+        if ($("deleteRoomBtn")) {
+            $("deleteRoomBtn").addEventListener("click", async () => {
                 if (!roomState.id || !roomState.isHost) return;
                 if (!confirm("Delete this room for everyone?")) return;
                 await fetch("/api/rooms/" + encodeURIComponent(roomState.id), {
@@ -2137,27 +2089,12 @@ def thumb():
     url = request.args.get("url", "").strip()
     if not is_web_url(url):
         return jsonify(thumb=None), 400
-    if url in THUMB_CACHE:
-        return jsonify(thumb=THUMB_CACHE[url] or None)
-    try:
-        resp = safe_get(requests, url, headers=HEADERS, timeout=8, stream=True)
+    if url not in THUMB_CACHE:
         try:
-            if "text/html" in resp.headers.get("Content-Type", "").lower():
-                soup = BeautifulSoup(read_html(resp, 262144), "html.parser")
-                if resp.ok:
-                    if not TITLE_CACHE.get(url) and soup.title and soup.title.string:
-                        t = clean_text(soup.title.string)
-                        if t:
-                            TITLE_CACHE[url] = t
-                    found = extract_thumbnail(soup, resp.url)
-                    THUMB_CACHE[url] = found
-                    return jsonify(thumb=found or None)
-        finally:
-            resp.close()
-    except Exception:
-        pass
-    THUMB_CACHE[url] = ""
-    return jsonify(thumb=None)
+            fetch_page_meta(url)
+        except Exception:
+            THUMB_CACHE[url] = ""
+    return jsonify(thumb=THUMB_CACHE.get(url) or None)
 
 
 @app.route("/stream")
@@ -2172,9 +2109,7 @@ def stream():
         return jsonify(error="Could not load this server"), 502
     if not data["stream_url"]:
         return jsonify(error="No media found"), 404
-    return jsonify(
-        stream_url=data["stream_url"], media_kind=data["media_kind"]
-    )
+    return jsonify(stream_url=data["stream_url"], media_kind=data["media_kind"])
 
 
 @app.route("/watch")
