@@ -31,6 +31,7 @@ HEADERS = {
 
 SITEMAP_CACHE = {"urls": [], "titles": {}, "failed": 0, "expires": 0}
 TITLE_CACHE = {}
+THUMB_CACHE = {}
 PER_PAGE = 60
 
 ROOMS = {}
@@ -95,6 +96,23 @@ def read_html(resp, max_bytes=524288):
             break
     raw = b"".join(chunks)[:max_bytes]
     return raw.decode(resp.encoding or "utf-8", errors="replace")
+
+
+def extract_thumbnail(soup, base_url):
+    for attr, key in (("property", "og:image"), ("name", "twitter:image")):
+        tag = soup.find("meta", attrs={attr: key})
+        if tag and tag.get("content"):
+            cand = urljoin(base_url, tag["content"].strip())
+            if is_web_url(cand):
+                return cand
+    for img in soup.find_all("img", src=True):
+        src = img["src"].strip()
+        if not src or src.startswith("data:"):
+            continue
+        cand = urljoin(base_url, src)
+        if is_web_url(cand):
+            return cand
+    return ""
 
 
 def fetch_sitemap(sitemap_url):
@@ -173,21 +191,30 @@ def slug_name(url):
 
 def page_card(url):
     name = TITLE_CACHE.get(url, "")
-    if not name:
+    thumb = THUMB_CACHE.get(url)
+    if not name or thumb is None:
         try:
             resp = safe_get(requests, url, headers=HEADERS, timeout=8, stream=True)
             try:
                 if "text/html" in resp.headers.get("Content-Type", "").lower():
                     soup = BeautifulSoup(read_html(resp, 262144), "html.parser")
-                    if resp.ok and soup.title and soup.title.string:
-                        name = clean_text(soup.title.string)
-                        if name:
-                            TITLE_CACHE[url] = name
+                    if resp.ok:
+                        if not name and soup.title and soup.title.string:
+                            name = clean_text(soup.title.string)
+                            if name:
+                                TITLE_CACHE[url] = name
+                        if thumb is None:
+                            thumb = extract_thumbnail(soup, resp.url)
+                            THUMB_CACHE[url] = thumb
             finally:
                 resp.close()
         except (requests.RequestException, ValueError) as e:
             print(f"Page error ({url}): {e}")
-    return {"url": url, "name": name or slug_name(url)}
+    return {
+        "url": url,
+        "name": name or slug_name(url),
+        "thumb": THUMB_CACHE.get(url) or None,
+    }
 
 
 def home_videos():
@@ -301,14 +328,9 @@ def resolve_page_or_media(target_url):
         TITLE_CACHE[target_url] = title
         TITLE_CACHE[final_url] = title
 
-    thumbnail = None
-    og_img = soup.find("meta", property="og:image")
-    if og_img and og_img.get("content"):
-        thumbnail = urljoin(final_url, og_img["content"])
-    else:
-        img = soup.find("img", src=True)
-        if img:
-            thumbnail = urljoin(final_url, img["src"])
+    thumbnail = extract_thumbnail(soup, final_url) or None
+    THUMB_CACHE[target_url] = thumbnail or ""
+    THUMB_CACHE[final_url] = thumbnail or ""
 
     base_domain = urlparse(final_url).netloc
     other_links = []
@@ -328,7 +350,13 @@ def resolve_page_or_media(target_url):
             seen.add(u)
             if text and text != u:
                 TITLE_CACHE[u] = text
-            other_links.append({"href": u, "text": text or u})
+            other_links.append(
+                {
+                    "href": u,
+                    "text": text or u,
+                    "thumb": THUMB_CACHE.get(u) or None,
+                }
+            )
 
     direct_stream = None
     media_kind = "video"
@@ -415,30 +443,40 @@ UI_TEMPLATE = """
         .icon-btn.danger:hover { background: #fdecea; }
         .badge { position: absolute; top: 3px; right: 3px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: #0f0f0f; color: #fff; font-size: 10px; font-weight: 700; display: grid; place-items: center; }
 
+        .search-wrap { position: relative; width: 100%; max-width: 600px; min-width: 0; }
         .search { display: flex; width: 100%; min-width: 0; height: 44px; }
         .search input { flex: 1; min-width: 0; padding: 0 18px; font: inherit; font-size: 16px; color: inherit; background: #fff; border: 1px solid #ccc; border-radius: 22px 0 0 22px; outline: none; }
         .search input:focus { border-color: #065fd4; }
         .search button { width: 60px; flex: none; display: grid; place-items: center; background: #f8f8f8; color: #0f0f0f; border: 1px solid #ccc; border-left: 0; border-radius: 0 22px 22px 0; cursor: pointer; }
         .search button:hover { background: #eee; }
 
+        .suggest-box { position: absolute; top: calc(100% + 6px); left: 0; right: 0; background: #fff; border: 1px solid #e0e0e0; border-radius: 16px; box-shadow: 0 8px 24px rgba(0,0,0,0.14); z-index: 35; overflow: hidden; max-height: 360px; overflow-y: auto; }
+        .suggest-item { display: flex; align-items: center; gap: 10px; padding: 10px 14px; font-size: 14px; color: #0f0f0f; border-bottom: 1px solid #f4f4f4; }
+        .suggest-item:last-child { border-bottom: 0; }
+        .suggest-item:hover, .suggest-item.active { background: #f2f2f2; }
+        .suggest-item img { width: 48px; height: 28px; object-fit: cover; border-radius: 6px; flex: none; background: #eee; }
+        .suggest-item span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
         .top-float { position: fixed; top: calc(10px + env(safe-area-inset-top)); left: calc(12px + env(safe-area-inset-left)); z-index: 15; }
 
         .home { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; padding: 0 16px 10vh; }
         .home .logo { font-size: 34px; }
         .home .logo svg { width: 48px; height: 48px; }
-        .home .search { max-width: 600px; height: 48px; }
+        .home .search { height: 48px; }
         .home .search input { border-radius: 24px 0 0 24px; }
         .home .search button { border-radius: 0 24px 24px 0; }
         .videos { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; width: 100%; max-width: 700px; }
-        .video-card { flex: 1 1 0; min-width: 140px; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 16px 10px; border-radius: 12px; background: #f2f2f2; text-align: center; }
+        .video-card { flex: 1 1 0; min-width: 140px; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 12px 10px; border-radius: 12px; background: #f2f2f2; text-align: center; overflow: hidden; }
         .video-card:hover { background: #e5e5e5; }
         .video-card svg { width: 40px; height: 40px; }
+        .video-card img.home-thumb { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 8px; background: #ddd; }
         .video-card span { min-width: 0; max-width: 100%; font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
         .btn.active { background: #0f0f0f; color: #fff; }
         [hidden] { display: none !important; }
 
         header { position: sticky; top: 0; z-index: 10; background: #fff; border-bottom: 1px solid #e5e5e5; padding: 8px 12px; display: flex; align-items: center; gap: 10px; }
-        header .search { max-width: 600px; margin: 0 auto; height: 40px; }
+        header .search-wrap { margin: 0 auto; }
+        header .search { height: 40px; }
         .header-room-actions { display: flex; align-items: center; gap: 4px; margin-left: auto; flex: none; }
 
         main { width: 100%; max-width: 1100px; margin: 0 auto; padding: 16px; }
@@ -461,8 +499,10 @@ UI_TEMPLATE = """
         .thumb { display: block; width: 100%; max-width: 480px; height: auto; border-radius: 12px; margin-top: 12px; }
 
         .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); gap: 12px; }
-        .card { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 14px; border: 1px solid #e5e5e5; border-radius: 12px; }
+        .card { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 10px; border: 1px solid #e5e5e5; border-radius: 12px; }
         .card:hover { background: #f2f2f2; }
+        .card-media { width: 88px; height: 52px; border-radius: 8px; background: #f4f4f4; display: grid; place-items: center; flex: none; overflow: hidden; }
+        .card-media img { width: 100%; height: 100%; object-fit: cover; display: block; }
         .card span { min-width: 0; font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
         .muted { color: #606060; }
         .error { display: flex; gap: 10px; padding: 14px; border-radius: 12px; background: #fdecea; color: #a50e0e; overflow-wrap: anywhere; margin-bottom: 12px; }
@@ -477,8 +517,10 @@ UI_TEMPLATE = """
         .drawer-search input { width: 100%; height: 38px; padding: 0 14px; border: 1px solid #ccc; border-radius: 19px; font: inherit; font-size: 14px; outline: none; }
         .drawer-search input:focus { border-color: #065fd4; }
         .room-list { flex: 1; overflow-y: auto; padding: 10px 14px; display: flex; flex-direction: column; gap: 8px; }
-        .room-item { display: flex; align-items: center; gap: 10px; padding: 12px; border: 1px solid #e5e5e5; border-radius: 12px; background: #fff; text-align: left; cursor: pointer; width: 100%; font: inherit; }
+        .room-item { display: flex; align-items: center; gap: 10px; padding: 10px; border: 1px solid #e5e5e5; border-radius: 12px; background: #fff; text-align: left; cursor: pointer; width: 100%; font: inherit; }
         .room-item:hover { background: #f5f5f5; }
+        .room-thumb { width: 64px; height: 40px; border-radius: 8px; background: #f2f2f2; display: grid; place-items: center; flex: none; overflow: hidden; }
+        .room-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
         .room-item-info { flex: 1; min-width: 0; }
         .room-item-title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .room-item-meta { font-size: 12px; color: #606060; margin-top: 2px; display: flex; align-items: center; gap: 6px; }
@@ -567,10 +609,13 @@ UI_TEMPLATE = """
     {% endmacro %}
 
     {% macro searchbar(focus) %}
-        <form class="search" method="GET" action="/" role="search">
-            <input type="search" name="q" placeholder="Search" aria-label="Search keyword, path or URL" value="{{ query }}" autocomplete="off" required {% if focus %}autofocus{% endif %}>
-            <button type="submit" aria-label="Search"><svg><use href="#search"/></svg></button>
-        </form>
+        <div class="search-wrap" id="searchWrap">
+            <form class="search" method="GET" action="/" role="search">
+                <input type="search" id="searchInput" name="q" placeholder="Search" aria-label="Search keyword, path or URL" value="{{ query }}" autocomplete="off" required {% if focus %}autofocus{% endif %}>
+                <button type="submit" aria-label="Search"><svg><use href="#search"/></svg></button>
+            </form>
+            <div class="suggest-box" id="suggestBox" hidden></div>
+        </div>
     {% endmacro %}
 
     {% macro copybutton() %}
@@ -650,7 +695,14 @@ UI_TEMPLATE = """
             {% if videos %}
                 <nav class="videos" aria-label="Videos">
                     {% for v in videos %}
-                        <a class="video-card" href="/watch?url={{ v.url | urlencode }}" title="{{ v.name }}"><svg><use href="#video"/></svg><span>{{ v.name }}</span></a>
+                        <a class="video-card" href="/watch?url={{ v.url | urlencode }}" title="{{ v.name }}" data-thumb-url="{{ v.url }}" data-fallback="video">
+                            {% if v.thumb %}
+                                <img class="home-thumb" src="{{ v.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<svg><use href=&quot;#video&quot;/></svg>'">
+                            {% else %}
+                                <svg><use href="#video"/></svg>
+                            {% endif %}
+                            <span>{{ v.name }}</span>
+                        </a>
                     {% endfor %}
                 </nav>
             {% else %}
@@ -702,7 +754,7 @@ UI_TEMPLATE = """
                     <div class="player" id="player" hidden></div>
                     <h1 id="mediaTitle">{{ data.title }}</h1>
                     {% if data.thumbnail %}<img src="{{ data.thumbnail }}" class="thumb" alt="" referrerpolicy="no-referrer">{% endif %}
-                    <div class="actions" id="mediaActions">
+                    <div class="actions" id="mediaActions" hidden>
                         {{ copybutton() }}
                         <button type="button" class="btn primary" id="openCreateRoom"><svg><use href="#users"/></svg><span>Create Room</span></button>
                     </div>
@@ -734,7 +786,16 @@ UI_TEMPLATE = """
                         <h2>Page links</h2>
                         <div class="grid">
                             {% for link in data.other_links %}
-                                <a class="card" href="/watch?url={{ link.href | urlencode }}" title="{{ link.text }}"><svg><use href="#link"/></svg><span>{{ link.text }}</span></a>
+                                <a class="card" href="/watch?url={{ link.href | urlencode }}" title="{{ link.text }}" data-thumb-url="{{ link.href }}" data-fallback="link">
+                                    <div class="card-media">
+                                        {% if link.thumb %}
+                                            <img src="{{ link.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<svg><use href=&quot;#link&quot;/></svg>'">
+                                        {% else %}
+                                            <svg><use href="#link"/></svg>
+                                        {% endif %}
+                                    </div>
+                                    <span>{{ link.text }}</span>
+                                </a>
                             {% endfor %}
                         </div>
                     {% endif %}
@@ -746,7 +807,16 @@ UI_TEMPLATE = """
                 <p class="muted" style="margin-bottom:12px">Searched {{ indexed }} URLs{% if failed %}. {{ failed }} sitemap files could not be loaded, check the terminal{% endif %}.</p>
                 <div class="grid">
                     {% for item in results %}
-                        <a class="card" href="/watch?url={{ item.url | urlencode }}" title="{{ item.title }}"><svg><use href="#play"/></svg><span>{{ item.title }}</span></a>
+                        <a class="card" href="/watch?url={{ item.url | urlencode }}" title="{{ item.title }}" data-thumb-url="{{ item.url }}" data-fallback="play">
+                            <div class="card-media">
+                                {% if item.thumb %}
+                                    <img src="{{ item.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<svg><use href=&quot;#play&quot;/></svg>'">
+                                {% else %}
+                                    <svg><use href="#play"/></svg>
+                                {% endif %}
+                            </div>
+                            <span>{{ item.title }}</span>
+                        </a>
                     {% else %}
                         <p class="muted">No results. Try a different keyword.</p>
                     {% endfor %}
@@ -770,6 +840,12 @@ UI_TEMPLATE = """
         const servers = document.querySelectorAll(".server");
         let latest = 0;
         let hlsInstance = null;
+
+        function escapeHtml(str) {
+            return String(str || "").replace(/[&<>"']/g, (c) => ({
+                "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+            }[c]));
+        }
 
         function attachSource(media, src) {
             if (!src || !(src.startsWith("http://") || src.startsWith("https://"))) return;
@@ -841,6 +917,8 @@ UI_TEMPLATE = """
             player.hidden = false;
             media.play().catch(showTapToPlay);
             bindHostMediaEvents(media);
+            const mediaActs = document.getElementById("mediaActions");
+            if (mediaActs && !roomState.id) mediaActs.hidden = false;
             const url = document.getElementById("url");
             const download = document.getElementById("download");
             if (url) url.textContent = url.title = data.stream_url;
@@ -898,6 +976,137 @@ UI_TEMPLATE = """
                 } catch (e) {}
             });
         });
+
+        (function initLazyThumbnails() {
+            const cards = document.querySelectorAll("[data-thumb-url]");
+            if (!cards.length) return;
+            const loadThumb = async (card) => {
+                const target = card.dataset.thumbUrl;
+                if (!target || card.querySelector("img")) return;
+                try {
+                    const res = await fetch("/thumb?url=" + encodeURIComponent(target));
+                    const json = await res.json();
+                    if (!json.thumb) return;
+                    const fallback = card.dataset.fallback || "play";
+                    const img = document.createElement("img");
+                    img.src = json.thumb;
+                    img.alt = "";
+                    img.setAttribute("referrerpolicy", "no-referrer");
+                    if (card.classList.contains("video-card")) {
+                        img.className = "home-thumb";
+                        img.onerror = () => { img.outerHTML = `<svg><use href="#${fallback}"/></svg>`; };
+                        const oldSvg = card.querySelector("svg");
+                        if (oldSvg) oldSvg.replaceWith(img);
+                    } else {
+                        const holder = card.querySelector(".card-media");
+                        if (!holder) return;
+                        img.onerror = () => { holder.innerHTML = `<svg><use href="#${fallback}"/></svg>`; };
+                        holder.replaceChildren(img);
+                    }
+                } catch (e) {}
+            };
+
+            if ("IntersectionObserver" in window) {
+                const obs = new IntersectionObserver((entries) => {
+                    entries.forEach((entry) => {
+                        if (entry.isIntersecting) {
+                            obs.unobserve(entry.target);
+                            loadThumb(entry.target);
+                        }
+                    });
+                }, { rootMargin: "150px" });
+                cards.forEach((c) => {
+                    if (!c.querySelector("img")) obs.observe(c);
+                });
+            }
+        })();
+
+        (function initSearchSuggest() {
+            const input = document.getElementById("searchInput");
+            const box = document.getElementById("suggestBox");
+            const wrap = document.getElementById("searchWrap");
+            if (!input || !box || !wrap) return;
+
+            let timer = null;
+            let seq = 0;
+            let activeIdx = -1;
+
+            function hideBox() {
+                box.hidden = true;
+                activeIdx = -1;
+            }
+
+            function renderSuggest(items) {
+                if (!items.length) {
+                    hideBox();
+                    return;
+                }
+                box.replaceChildren();
+                activeIdx = -1;
+                items.forEach((item) => {
+                    const a = document.createElement("a");
+                    a.className = "suggest-item";
+                    a.href = "/watch?url=" + encodeURIComponent(item.url);
+                    a.title = item.title;
+                    if (item.thumb) {
+                        const img = document.createElement("img");
+                        img.src = item.thumb;
+                        img.alt = "";
+                        img.setAttribute("referrerpolicy", "no-referrer");
+                        img.onerror = () => { img.outerHTML = '<svg><use href="#play"/></svg>'; };
+                        a.appendChild(img);
+                    } else {
+                        a.insertAdjacentHTML("beforeend", '<svg><use href="#play"/></svg>');
+                    }
+                    const span = document.createElement("span");
+                    span.textContent = item.title;
+                    a.appendChild(span);
+                    box.appendChild(a);
+                });
+                box.hidden = false;
+            }
+
+            input.addEventListener("input", () => {
+                clearTimeout(timer);
+                const q = input.value.trim();
+                if (q.length < 2 || q.startsWith("http://") || q.startsWith("https://") || q.startsWith("/")) {
+                    hideBox();
+                    return;
+                }
+                timer = setTimeout(async () => {
+                    const cur = ++seq;
+                    try {
+                        const res = await fetch("/api/suggest?q=" + encodeURIComponent(q));
+                        const data = await res.json();
+                        if (cur === seq) renderSuggest(data.items || []);
+                    } catch (e) {}
+                }, 180);
+            });
+
+            input.addEventListener("keydown", (e) => {
+                if (box.hidden) return;
+                const items = box.querySelectorAll(".suggest-item");
+                if (!items.length) return;
+                if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    activeIdx = (activeIdx + 1) % items.length;
+                    items.forEach((el, i) => el.classList.toggle("active", i === activeIdx));
+                } else if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    activeIdx = (activeIdx - 1 + items.length) % items.length;
+                    items.forEach((el, i) => el.classList.toggle("active", i === activeIdx));
+                } else if (e.key === "Enter" && activeIdx >= 0) {
+                    e.preventDefault();
+                    window.location.href = items[activeIdx].href;
+                } else if (e.key === "Escape") {
+                    hideBox();
+                }
+            });
+
+            document.addEventListener("click", (e) => {
+                if (!wrap.contains(e.target)) hideBox();
+            });
+        })();
 
         const backdrop = document.getElementById("backdrop");
         const drawer = document.getElementById("drawer");
@@ -977,8 +1186,11 @@ UI_TEMPLATE = """
                 const btn = document.createElement("button");
                 btn.type = "button";
                 btn.className = "room-item";
+                const thumbHtml = r.thumbnail
+                    ? `<img src="${escapeHtml(r.thumbnail)}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<svg><use href=&quot;#play&quot;/></svg>'">`
+                    : '<svg><use href="#play"/></svg>';
                 btn.innerHTML = `
-                    <svg><use href="#play"/></svg>
+                    <div class="room-thumb">${thumbHtml}</div>
                     <div class="room-item-info">
                         <div class="room-item-title">${escapeHtml(r.title)}</div>
                         <div class="room-item-meta">
@@ -1000,12 +1212,6 @@ UI_TEMPLATE = """
         }
 
         roomSearch.addEventListener("input", renderRoomList);
-
-        function escapeHtml(str) {
-            return String(str || "").replace(/[&<>"']/g, (c) => ({
-                "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-            }[c]));
-        }
 
         const openCreateBtn = document.getElementById("openCreateRoom");
         const createForm = document.getElementById("createForm");
@@ -1200,7 +1406,7 @@ UI_TEMPLATE = """
             const normalOpts = document.getElementById("normalOptions");
             if (normalOpts) normalOpts.hidden = false;
             const mediaActs = document.getElementById("mediaActions");
-            if (mediaActs) mediaActs.hidden = false;
+            if (mediaActs) mediaActs.hidden = !(PAGE_DATA && PAGE_DATA.stream_url);
             const chatSec = document.getElementById("roomChatSection");
             if (chatSec) chatSec.hidden = true;
             const pill = document.getElementById("syncPill");
@@ -1241,7 +1447,8 @@ UI_TEMPLATE = """
                         playing: m ? !m.paused : true,
                         time: m ? m.currentTime : 0,
                         stream_url: PAGE_DATA ? PAGE_DATA.stream_url : null,
-                        media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video"
+                        media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video",
+                        thumbnail: PAGE_DATA ? PAGE_DATA.thumbnail : null
                     } : null
                 })
             }).catch(() => {});
@@ -1268,7 +1475,8 @@ UI_TEMPLATE = """
                             playing: m ? !m.paused : true,
                             time: m ? m.currentTime : 0,
                             stream_url: PAGE_DATA ? PAGE_DATA.stream_url : null,
-                            media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video"
+                            media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video",
+                            thumbnail: PAGE_DATA ? PAGE_DATA.thumbnail : null
                         } : null
                     })
                 });
@@ -1611,7 +1819,11 @@ def render_results(results, indexed, failed, nav, query=""):
     page = min(max(request.args.get("page", 1, type=int), 1), pages)
     start = (page - 1) * PER_PAGE
     items = [
-        {"url": u, "title": TITLE_CACHE.get(u) or slug_name(u)}
+        {
+            "url": u,
+            "title": TITLE_CACHE.get(u) or slug_name(u),
+            "thumb": THUMB_CACHE.get(u) or None,
+        }
         for u in results[start : start + PER_PAGE]
     ]
     return render_page(
@@ -1655,6 +1867,58 @@ def index():
     )
 
 
+@app.route("/api/suggest")
+def api_suggest():
+    query = request.args.get("q", "").strip()
+    if len(query) < 2 or query.startswith(("http://", "https://", "/")):
+        return jsonify(items=[])
+    urls = parse_sitemap(SITEMAP_URL)
+    tokens = [t for t in re.split(r"[\s\-_/+]+", query.lower()) if t]
+    if not tokens:
+        return jsonify(items=[])
+    matches = []
+    for u in urls:
+        if urlparse(u).path.strip("/") and not SKIP_PAGES.search(u) and match_url(u, tokens):
+            matches.append(
+                {
+                    "url": u,
+                    "title": TITLE_CACHE.get(u) or slug_name(u),
+                    "thumb": THUMB_CACHE.get(u) or None,
+                }
+            )
+            if len(matches) >= 8:
+                break
+    return jsonify(items=matches)
+
+
+@app.route("/thumb")
+def thumb():
+    url = request.args.get("url", "").strip()
+    if not is_web_url(url):
+        return jsonify(thumb=None), 400
+    if url in THUMB_CACHE:
+        return jsonify(thumb=THUMB_CACHE[url] or None)
+    try:
+        resp = safe_get(requests, url, headers=HEADERS, timeout=8, stream=True)
+        try:
+            if "text/html" in resp.headers.get("Content-Type", "").lower():
+                soup = BeautifulSoup(read_html(resp, 262144), "html.parser")
+                if resp.ok:
+                    if not TITLE_CACHE.get(url) and soup.title and soup.title.string:
+                        t = clean_text(soup.title.string)
+                        if t:
+                            TITLE_CACHE[url] = t
+                    found = extract_thumbnail(soup, resp.url)
+                    THUMB_CACHE[url] = found
+                    return jsonify(thumb=found or None)
+        finally:
+            resp.close()
+    except Exception:
+        pass
+    THUMB_CACHE[url] = ""
+    return jsonify(thumb=None)
+
+
 @app.route("/stream")
 def stream():
     url = request.args.get("url", "").strip()
@@ -1691,7 +1955,7 @@ def watch(direct_url=None):
                 "media_kind": "video",
                 "stream_url": None,
                 "title": room["title"],
-                "thumbnail": None,
+                "thumbnail": room.get("thumbnail"),
                 "verified_servers": [],
                 "other_links": [],
             }
@@ -1767,6 +2031,7 @@ def entry(room, token):
         room={
             "id": room["id"],
             "title": room["title"],
+            "thumbnail": room.get("thumbnail"),
             "state": live_state(room),
             "members": room["members"],
             "messages": room["messages"],
@@ -1783,6 +2048,7 @@ def api_list_rooms():
                 "id": r["id"],
                 "title": r["title"],
                 "host_name": r["host_name"],
+                "thumbnail": r.get("thumbnail"),
                 "count": len(r["members"]),
                 "has_password": bool(r["password"]),
             }
@@ -1795,11 +2061,13 @@ def api_list_rooms():
 def api_create_room():
     body = request.get_json(silent=True) or {}
     name = text_of(body.get("host_name"), 24, "Host")
+    raw_thumb = body.get("thumbnail")
     token = uuid.uuid4().hex
     now = time.time()
     room = {
         "id": uuid.uuid4().hex[:12],
         "title": text_of(body.get("title"), 120, "Watch Room"),
+        "thumbnail": raw_thumb if is_web_url(raw_thumb) else None,
         "password": str(body.get("password") or "").strip()[:32],
         "host_name": name,
         "created_at": now,
@@ -1876,6 +2144,8 @@ def api_sync_room(room_id):
         host_state = body.get("host_state")
         if user["host"] and isinstance(host_state, dict):
             room["state"] = make_state(host_state, room["state"], time.time())
+            if is_web_url(host_state.get("thumbnail")):
+                room["thumbnail"] = host_state["thumbnail"]
 
         for text in list(body.get("messages") or [])[:5]:
             message = text_of(text, 400)
