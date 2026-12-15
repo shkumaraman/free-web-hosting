@@ -56,7 +56,6 @@ SIZE_RE = re.compile(r"(\d+(?:\.\d+)?\s*(?:[KMGT]i?B|bytes))", re.IGNORECASE)
 TOUCH_GENERIC = re.compile(
     r"^(video\s*)?(download\s*)?(link|server|watch|play)?\s*\d*$", re.IGNORECASE
 )
-BAD_IMG_RE = re.compile(r"(logo|icon|avatar|favicon|spinner|loader|pixel|1x1)", re.IGNORECASE)
 
 
 def clean_text(text):
@@ -125,49 +124,20 @@ def read_html(resp, max_bytes=524288):
 
 
 def extract_thumbnail(soup, base_url):
-    meta_specs = (
-        ("property", "og:image"),
-        ("name", "og:image"),
-        ("property", "og:image:secure_url"),
-        ("name", "twitter:image"),
-        ("property", "twitter:image"),
-        ("itemprop", "image"),
-    )
-    for attr, key in meta_specs:
+    for attr, key in (("property", "og:image"), ("name", "twitter:image")):
         tag = soup.find("meta", attrs={attr: key})
         if tag and tag.get("content"):
             cand = urljoin(base_url, tag["content"].strip())
             if is_web_url(cand):
                 return cand
-    link_img = soup.find("link", rel=lambda r: r and "image_src" in r)
-    if link_img and link_img.get("href"):
-        cand = urljoin(base_url, link_img["href"].strip())
-        if is_web_url(cand):
-            return cand
-    for vid in soup.find_all("video", poster=True):
-        poster = vid["poster"].strip()
-        if poster and not poster.startswith("data:"):
-            cand = urljoin(base_url, poster)
-            if is_web_url(cand):
-                return cand
-    fallback_img = ""
-    for img in soup.find_all("img"):
-        src = ""
-        for attr in ("data-src", "data-original", "data-lazy-src", "src"):
-            val = (img.get(attr) or "").strip()
-            if val and not val.startswith("data:"):
-                src = val
-                break
-        if not src:
+    for img in soup.find_all("img", src=True):
+        src = img["src"].strip()
+        if not src or src.startswith("data:"):
             continue
         cand = urljoin(base_url, src)
-        if not is_web_url(cand):
-            continue
-        if not fallback_img:
-            fallback_img = cand
-        if not BAD_IMG_RE.search(cand):
+        if is_web_url(cand):
             return cand
-    return fallback_img
+    return ""
 
 
 def fetch_sitemap(sitemap_url):
@@ -276,14 +246,14 @@ def fetch_page_meta(url, max_bytes=262144):
                     t = clean_text(soup.title.string)
                     if t:
                         TITLE_CACHE[url] = t
-                if not THUMB_CACHE.get(url):
+                if url not in THUMB_CACHE:
                     THUMB_CACHE[url] = extract_thumbnail(soup, resp.url)
     finally:
         resp.close()
 
 
 def page_card(url):
-    if not TITLE_CACHE.get(url) or not THUMB_CACHE.get(url):
+    if not TITLE_CACHE.get(url) or url not in THUMB_CACHE:
         try:
             fetch_page_meta(url)
         except Exception as e:
@@ -367,10 +337,9 @@ def get_final_cdn_url(url, session):
         resp.close()
 
 
-def resolve_page_or_media(target_url, hint_thumb=None):
+def resolve_page_or_media(target_url):
     session = requests.Session()
     session.headers.update(HEADERS)
-    valid_hint = hint_thumb if is_web_url(hint_thumb) else None
 
     resp = safe_get(session, target_url, timeout=15, stream=True)
     try:
@@ -391,23 +360,12 @@ def resolve_page_or_media(target_url, hint_thumb=None):
 
         if is_direct_media:
             is_audio = "audio/" in content_type or path.endswith((".mp3", ".m4a"))
-            cached_thumb = (
-                THUMB_CACHE.get(target_url)
-                or THUMB_CACHE.get(final_url)
-                or valid_hint
-                or None
-            )
-            if cached_thumb:
-                THUMB_CACHE[target_url] = cached_thumb
-                THUMB_CACHE[final_url] = cached_thumb
             return {
                 "page_url": target_url,
                 "media_kind": "audio" if is_audio else "video",
                 "stream_url": final_url,
-                "title": TITLE_CACHE.get(target_url)
-                or clean_text(unquote(os.path.basename(urlparse(final_url).path)))
-                or "Resolved Media",
-                "thumbnail": cached_thumb,
+                "title": clean_text(unquote(os.path.basename(urlparse(final_url).path))) or "Resolved Media",
+                "thumbnail": None,
                 "verified_servers": [],
                 "touch_links": [],
                 "other_links": [],
@@ -421,8 +379,6 @@ def resolve_page_or_media(target_url, hint_thumb=None):
 
     soup = BeautifulSoup(html, "html.parser")
     for tag in soup(["style", "script", "link"]):
-        if tag.name == "link" and "image_src" in (tag.get("rel") or []):
-            continue
         tag.decompose()
 
     title = (
@@ -435,24 +391,11 @@ def resolve_page_or_media(target_url, hint_thumb=None):
         TITLE_CACHE[target_url] = title
         TITLE_CACHE[final_url] = title
 
-    thumbnail = (
-        extract_thumbnail(soup, final_url)
-        or THUMB_CACHE.get(target_url)
-        or THUMB_CACHE.get(final_url)
-        or valid_hint
-        or None
-    )
-    if thumbnail:
-        THUMB_CACHE[target_url] = thumbnail
-        THUMB_CACHE[final_url] = thumbnail
+    thumbnail = extract_thumbnail(soup, final_url) or None
+    THUMB_CACHE[target_url] = thumbnail or ""
+    THUMB_CACHE[final_url] = thumbnail or ""
 
     touch_links = extract_touch_links(soup, final_url)
-    for t in touch_links:
-        if thumbnail and not THUMB_CACHE.get(t["href"]):
-            THUMB_CACHE[t["href"]] = thumbnail
-        if t["label"] and not TITLE_CACHE.get(t["href"]):
-            TITLE_CACHE[t["href"]] = t["label"]
-
     touch_hrefs = {t["href"] for t in touch_links}
 
     base_domain = urlparse(final_url).netloc
@@ -475,22 +418,11 @@ def resolve_page_or_media(target_url, hint_thumb=None):
             seen.add(u)
             if text and text != u:
                 TITLE_CACHE[u] = text
-            img_tag = a.find("img")
-            inline_thumb = ""
-            if img_tag:
-                for attr in ("data-src", "data-original", "src"):
-                    v = (img_tag.get(attr) or "").strip()
-                    if v and not v.startswith("data:"):
-                        cand = urljoin(final_url, v)
-                        if is_web_url(cand):
-                            inline_thumb = cand
-                            THUMB_CACHE[u] = cand
-                            break
             other_links.append(
                 {
                     "href": u,
                     "text": text or u,
-                    "thumb": inline_thumb or THUMB_CACHE.get(u) or None,
+                    "thumb": THUMB_CACHE.get(u) or None,
                 }
             )
 
@@ -862,7 +794,7 @@ UI_TEMPLATE = """
             {% if videos %}
                 <nav class="videos" aria-label="Videos">
                     {% for v in videos[:4] %}
-                        <a class="video-card" href="/watch?url={{ v.url | urlencode }}{% if v.thumb %}&thumb={{ v.thumb | urlencode }}{% endif %}" title="{{ v.name }}" data-thumb-url="{{ v.url }}">
+                        <a class="video-card" href="/watch?url={{ v.url | urlencode }}" title="{{ v.name }}" data-thumb-url="{{ v.url }}">
                             {% if v.thumb %}
                                 <img class="home-thumb" src="{{ v.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<div class=&quot;home-fallback&quot;><svg><use href=&quot;#play&quot;/></svg></div>'">
                             {% else %}
@@ -944,7 +876,7 @@ UI_TEMPLATE = """
                         <h2>Links ({{ data.touch_links|length }})</h2>
                         <div class="touch-list" id="touchList">
                             {% for t in data.touch_links %}
-                                <a class="touch-link" href="/watch?url={{ t.href | urlencode }}{% if data.thumbnail %}&thumb={{ data.thumbnail | urlencode }}{% endif %}" title="{{ t.href }}">
+                                <a class="touch-link" href="/watch?url={{ t.href | urlencode }}" title="{{ t.href }}">
                                     <span class="touch-play"><svg><use href="#play"/></svg></span>
                                     <span class="touch-info">
                                         <span class="touch-label">{{ t.label }}</span>
@@ -960,7 +892,7 @@ UI_TEMPLATE = """
                         <h2>Servers ({{ data.verified_servers|length }})</h2>
                         <div class="actions">
                             {% for srv in data.verified_servers %}
-                                <a class="btn server{% if loop.first and data.stream_url %} active{% endif %}" data-url="{{ srv }}" href="/watch?url={{ srv | urlencode }}{% if data.thumbnail %}&thumb={{ data.thumbnail | urlencode }}{% endif %}" title="{{ srv }}"><svg><use href="#play"/></svg><span>Server {{ loop.index }}</span></a>
+                                <a class="btn server{% if loop.first and data.stream_url %} active{% endif %}" data-url="{{ srv }}" href="/watch?url={{ srv | urlencode }}" title="{{ srv }}"><svg><use href="#play"/></svg><span>Server {{ loop.index }}</span></a>
                             {% endfor %}
                         </div>
                     {% endif %}
@@ -969,8 +901,7 @@ UI_TEMPLATE = """
                         <h2>Page links</h2>
                         <div class="grid">
                             {% for link in data.other_links %}
-                                {% set item_thumb = link.thumb or data.thumbnail %}
-                                <a class="card" href="/watch?url={{ link.href | urlencode }}{% if item_thumb %}&thumb={{ item_thumb | urlencode }}{% endif %}" title="{{ link.text }}" data-thumb-url="{{ link.href }}">
+                                <a class="card" href="/watch?url={{ link.href | urlencode }}" title="{{ link.text }}" data-thumb-url="{{ link.href }}">
                                     <div class="card-media">
                                         {% if link.thumb %}
                                             <img src="{{ link.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<svg><use href=&quot;#play&quot;/></svg>'">
@@ -991,7 +922,7 @@ UI_TEMPLATE = """
                 <p class="muted" style="margin-bottom:12px">Searched {{ indexed }} URLs{% if failed %}. {{ failed }} sitemap files could not be loaded, check the terminal{% endif %}.</p>
                 <div class="grid">
                     {% for item in results %}
-                        <a class="card" href="/watch?url={{ item.url | urlencode }}{% if item.thumb %}&thumb={{ item.thumb | urlencode }}{% endif %}" title="{{ item.title }}" data-thumb-url="{{ item.url }}">
+                        <a class="card" href="/watch?url={{ item.url | urlencode }}" title="{{ item.title }}" data-thumb-url="{{ item.url }}">
                             <div class="card-media">
                                 {% if item.thumb %}
                                     <img src="{{ item.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<svg><use href=&quot;#play&quot;/></svg>'">
@@ -1138,9 +1069,6 @@ UI_TEMPLATE = """
             media.autoplay = true;
             media.setAttribute("playsinline", "");
             media.setAttribute("referrerpolicy", "no-referrer");
-            if (!audio && (data.thumbnail || (PAGE_DATA && PAGE_DATA.thumbnail))) {
-                media.poster = data.thumbnail || PAGE_DATA.thumbnail;
-            }
             attachSource(media, data.stream_url);
             if (audio) {
                 const box = document.createElement("div");
@@ -1330,7 +1258,7 @@ UI_TEMPLATE = """
                     const a = document.createElement("a");
                     a.className = "suggest-item";
                     a.setAttribute("role", "option");
-                    a.href = "/watch?url=" + encodeURIComponent(item.url) + (item.thumb ? "&thumb=" + encodeURIComponent(item.thumb) : "");
+                    a.href = "/watch?url=" + encodeURIComponent(item.url);
                     a.title = item.title;
                     const media = document.createElement("div");
                     media.className = "suggest-media";
@@ -1349,10 +1277,7 @@ UI_TEMPLATE = """
                         showFallback();
                         queueThumb(async () => {
                             const thumb = await fetchThumb(item.url);
-                            if (thumb && a.isConnected) {
-                                a.href = "/watch?url=" + encodeURIComponent(item.url) + "&thumb=" + encodeURIComponent(thumb);
-                                showImage(thumb);
-                            }
+                            if (thumb && a.isConnected) showImage(thumb);
                         });
                     }
                     const span = document.createElement("span");
@@ -1523,15 +1448,6 @@ UI_TEMPLATE = """
                         </div>
                     </div>
                 `;
-                if (!r.thumbnail && r.page_url) {
-                    queueThumb(async () => {
-                        const t = await fetchThumb(r.page_url);
-                        const box = btn.querySelector(".room-thumb");
-                        if (t && box && btn.isConnected) {
-                            box.innerHTML = `<img src="${escapeHtml(t)}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<svg><use href=&quot;#play&quot;/></svg>'">`;
-                        }
-                    });
-                }
                 btn.addEventListener("click", () => {
                     if (!PAGE_DATA) {
                         window.location.href = "/watch?room=" + encodeURIComponent(r.id);
@@ -1558,14 +1474,6 @@ UI_TEMPLATE = """
 
         if ($("cancelCreate")) $("cancelCreate").addEventListener("click", closeAllOverlays);
 
-        function detectCurrentThumb() {
-            const m = getMediaEl();
-            const poster = m && m.poster && m.poster.startsWith("http") ? m.poster : null;
-            const pageImg = document.querySelector(".thumb");
-            const imgSrc = pageImg && pageImg.src && pageImg.src.startsWith("http") ? pageImg.src : null;
-            return (PAGE_DATA && PAGE_DATA.thumbnail) || poster || imgSrc || null;
-        }
-
         if ($("createForm")) {
             $("createForm").addEventListener("submit", async (e) => {
                 e.preventDefault();
@@ -1586,7 +1494,7 @@ UI_TEMPLATE = """
                             page_url: PAGE_DATA ? PAGE_DATA.page_url : null,
                             stream_url: PAGE_DATA ? PAGE_DATA.stream_url : null,
                             media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video",
-                            thumbnail: detectCurrentThumb(),
+                            thumbnail: PAGE_DATA ? PAGE_DATA.thumbnail : null,
                             host_name: nick,
                             password: password,
                             playing: actuallyPlaying,
@@ -1667,7 +1575,7 @@ UI_TEMPLATE = """
             });
         }
 
-        function restorePlayback(state, thumbnail) {
+        function restorePlayback(state) {
             if (!state.stream_url) {
                 roomState.hostReady = true;
                 return;
@@ -1678,8 +1586,7 @@ UI_TEMPLATE = """
             play({
                 stream_url: state.stream_url,
                 media_kind: state.media_kind,
-                page_url: state.page_url,
-                thumbnail: thumbnail
+                page_url: state.page_url
             });
             const m = getMediaEl();
             m.addEventListener("loadedmetadata", () => {
@@ -1734,7 +1641,7 @@ UI_TEMPLATE = """
                 pill.textContent = isHost ? "Hosting" : "Synced";
             }
 
-            if (!created) restorePlayback(room.state, room.thumbnail);
+            if (!created) restorePlayback(room.state);
 
             updateMembersUI(room.members || {});
             renderMessages(room.messages || []);
@@ -1819,7 +1726,7 @@ UI_TEMPLATE = """
                 stream_url: PAGE_DATA ? PAGE_DATA.stream_url : roomState.lastStreamUrl,
                 page_url: PAGE_DATA ? PAGE_DATA.page_url : roomState.pageUrl,
                 media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video",
-                thumbnail: detectCurrentThumb()
+                thumbnail: PAGE_DATA ? PAGE_DATA.thumbnail : null
             };
         }
 
@@ -2304,11 +2211,11 @@ def thumb():
     url = request.args.get("url", "").strip()
     if not is_web_url(url):
         return jsonify(thumb=None), 400
-    if not THUMB_CACHE.get(url):
+    if url not in THUMB_CACHE:
         try:
             fetch_page_meta(url)
         except Exception:
-            THUMB_CACHE.setdefault(url, "")
+            THUMB_CACHE[url] = ""
     return jsonify(thumb=THUMB_CACHE.get(url) or None)
 
 
@@ -2354,12 +2261,11 @@ def watch(direct_url=None):
         return render_page(data=data, room_info=room_info)
 
     target_url = direct_url or request.args.get("url", "").strip()
-    hint_thumb = request.args.get("thumb", "").strip()
     if not target_url.startswith(("http://", "https://")):
         return render_page(error="Enter a valid http or https URL."), 400
 
     try:
-        return render_page(data=resolve_page_or_media(target_url, hint_thumb=hint_thumb))
+        return render_page(data=resolve_page_or_media(target_url))
     except Exception as e:
         return render_page(error=f"Could not load this page: {e}")
 
@@ -2438,21 +2344,17 @@ def entry(room, token):
 def api_list_rooms():
     with ROOMS_LOCK:
         cleanup_rooms()
-        items = []
-        for r in ROOMS.values():
-            page_url = r["state"].get("page_url") or ""
-            thumb = r.get("thumbnail") or THUMB_CACHE.get(page_url) or None
-            items.append(
-                {
-                    "id": r["id"],
-                    "title": r["title"],
-                    "host_name": r["host_name"],
-                    "thumbnail": thumb,
-                    "page_url": page_url,
-                    "count": len(r["members"]),
-                    "has_password": bool(r["password"]),
-                }
-            )
+        items = [
+            {
+                "id": r["id"],
+                "title": r["title"],
+                "host_name": r["host_name"],
+                "thumbnail": r.get("thumbnail"),
+                "count": len(r["members"]),
+                "has_password": bool(r["password"]),
+            }
+            for r in ROOMS.values()
+        ]
     return jsonify(rooms=items)
 
 
@@ -2461,18 +2363,12 @@ def api_create_room():
     body = request.get_json(silent=True) or {}
     name = text_of(body.get("host_name"), 24, "Host")
     raw_thumb = body.get("thumbnail")
-    page_url = body.get("page_url")
-    resolved_thumb = (
-        raw_thumb
-        if is_web_url(raw_thumb)
-        else (THUMB_CACHE.get(page_url) if is_web_url(page_url) else None)
-    )
     token = uuid.uuid4().hex
     now = time.time()
     room = {
         "id": uuid.uuid4().hex[:12],
         "title": text_of(body.get("title"), 120, "Watch Room"),
-        "thumbnail": resolved_thumb or None,
+        "thumbnail": raw_thumb if is_web_url(raw_thumb) else None,
         "password": str(body.get("password") or "").strip()[:32],
         "host_name": name,
         "created_at": now,
