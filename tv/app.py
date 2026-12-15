@@ -1,6 +1,7 @@
 import gzip
 import hmac
 import ipaddress
+import json
 import os
 import re
 import socket
@@ -13,7 +14,7 @@ from urllib.parse import unquote, urlencode, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
-from flask import Flask, jsonify, render_template_string, request
+from flask import Flask, Response, jsonify, render_template_string, request, stream_with_context
 
 app = Flask(__name__)
 
@@ -23,12 +24,13 @@ BASE_URL = f"{urlparse(SITEMAP_URL).scheme}://{urlparse(SITEMAP_URL).netloc}"
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-        " (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+        " (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     ),
     "Referer": f"{BASE_URL}/",
     "Accept": "*/*",
 }
 
+SITEMAP_LOCK = threading.Lock()
 SITEMAP_CACHE = {"urls": [], "titles": {}, "index": {}, "failed": 0, "expires": 0}
 TITLE_CACHE = {}
 THUMB_CACHE = {}
@@ -40,6 +42,7 @@ TOUCH_LIMIT = 100
 
 ROOMS = {}
 ROOMS_LOCK = threading.Lock()
+ROOM_COND = threading.Condition(ROOMS_LOCK)
 ROOM_TTL = 14400
 
 JUNK_TEXT = re.compile(
@@ -55,6 +58,14 @@ SPLITTER = re.compile(r"[\s\-_/+.]+")
 SIZE_RE = re.compile(r"(\d+(?:\.\d+)?\s*(?:[KMGT]i?B|bytes))", re.IGNORECASE)
 TOUCH_GENERIC = re.compile(
     r"^(video\s*)?(download\s*)?(link|server|watch|play)?\s*\d*$", re.IGNORECASE
+)
+DIRECT_MEDIA_RE = re.compile(
+    r'["\'](https?://[^"\'\s<>]+\.(?:mp4|m3u8|webm|mp3|m4a)(?:\?[^"\'\s<>]*)?)["\']',
+    re.IGNORECASE,
+)
+META_VIDEO_RE = re.compile(
+    r'<meta[^>]+(?:property|name)=["\'](?:og:video(?::url|:secure_url)?|twitter:player)["\'][^>]+content=["\']([^"\']+)["\']',
+    re.IGNORECASE,
 )
 
 
@@ -77,14 +88,24 @@ def is_web_url(url):
 def is_public_url(url):
     if not is_web_url(url):
         return False
-    hostname = urlparse(url).hostname
+    parsed = urlparse(url)
+    if parsed.port not in (None, 80, 443):
+        return False
+    hostname = parsed.hostname
     if not hostname:
         return False
     try:
         infos = socket.getaddrinfo(hostname, None)
-        return bool(infos) and all(
-            ipaddress.ip_address(i[4][0].split("%")[0]).is_global for i in infos
-        )
+        if not infos:
+            return False
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0].split("%")[0])
+            mapped = getattr(ip, "ipv4_mapped", None)
+            if mapped:
+                ip = mapped
+            if not ip.is_global:
+                return False
+        return True
     except (OSError, ValueError, TypeError):
         return False
 
@@ -142,7 +163,7 @@ def extract_thumbnail(soup, base_url):
 
 def fetch_sitemap(sitemap_url):
     try:
-        resp = requests.get(sitemap_url, headers=HEADERS, timeout=30)
+        resp = safe_get(requests, sitemap_url, headers=HEADERS, timeout=30)
         resp.raise_for_status()
         content = resp.content
         if content[:2] == b"\x1f\x8b":
@@ -162,8 +183,7 @@ def fetch_sitemap(sitemap_url):
             if loc:
                 items.append((loc, title))
         return is_index, items, True
-    except Exception as e:
-        print(f"Sitemap error ({sitemap_url}): {e}")
+    except Exception:
         return False, [], False
 
 
@@ -176,36 +196,40 @@ def parse_sitemap(sitemap_url):
     if time.time() < SITEMAP_CACHE["expires"]:
         return SITEMAP_CACHE["urls"]
 
-    urls = {}
-    titles = {}
-    seen = {sitemap_url}
-    pending = [sitemap_url]
-    failed = 0
+    with SITEMAP_LOCK:
+        if time.time() < SITEMAP_CACHE["expires"]:
+            return SITEMAP_CACHE["urls"]
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        while pending:
-            batch, pending = pending, []
-            for is_index, items, ok in pool.map(fetch_sitemap, batch):
-                failed += not ok
-                for loc, title in items:
-                    if not is_index:
-                        urls[loc] = None
-                        if title:
-                            titles[loc] = title
-                    elif loc not in seen:
-                        seen.add(loc)
-                        pending.append(loc)
+        urls = {}
+        titles = {}
+        seen = {sitemap_url}
+        pending = [sitemap_url]
+        failed = 0
 
-    clean_urls = [u for u in urls if not JUNK_URL.search(u)]
-    TITLE_CACHE.update(titles)
-    SITEMAP_CACHE.update(
-        urls=clean_urls,
-        titles=titles,
-        index={u: url_key(u) for u in clean_urls},
-        failed=failed,
-        expires=time.time() + (60 if failed else 3600),
-    )
-    return SITEMAP_CACHE["urls"]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            while pending:
+                batch, pending = pending, []
+                for is_index, items, ok in pool.map(fetch_sitemap, batch):
+                    failed += not ok
+                    for loc, title in items:
+                        if not is_index:
+                            urls[loc] = None
+                            if title:
+                                titles[loc] = title
+                        elif loc not in seen:
+                            seen.add(loc)
+                            pending.append(loc)
+
+        clean_urls = [u for u in urls if not JUNK_URL.search(u)]
+        TITLE_CACHE.update(titles)
+        SITEMAP_CACHE.update(
+            urls=clean_urls,
+            titles=titles,
+            index={u: url_key(u) for u in clean_urls},
+            failed=failed,
+            expires=time.time() + (60 if failed else 3600),
+        )
+        return SITEMAP_CACHE["urls"]
 
 
 def slug_name(url):
@@ -256,8 +280,8 @@ def page_card(url):
     if not TITLE_CACHE.get(url) or url not in THUMB_CACHE:
         try:
             fetch_page_meta(url)
-        except Exception as e:
-            print(f"Page error ({url}): {e}")
+        except Exception:
+            pass
     return {
         "url": url,
         "name": TITLE_CACHE.get(url) or slug_name(url),
@@ -305,6 +329,20 @@ def extract_verified_links(html, base_url):
     return sorted(verified_links)
 
 
+def extract_fallback_media(soup, html, base_url):
+    for tag in soup.find_all(["video", "source", "audio"], src=True):
+        cand = urljoin(base_url, tag["src"].strip())
+        if is_web_url(cand) and cand != base_url:
+            return cand
+    normalized = html.replace("\\/", "/")
+    for pat in (DIRECT_MEDIA_RE, META_VIDEO_RE):
+        for m in pat.findall(normalized):
+            cand = urljoin(base_url, m.strip())
+            if is_web_url(cand) and cand != base_url:
+                return cand
+    return None
+
+
 def extract_touch_links(soup, base_url):
     found = []
     seen = set()
@@ -329,9 +367,30 @@ def extract_touch_links(soup, base_url):
     return found
 
 
-def get_final_cdn_url(url, session):
-    resp = safe_get(session, url, timeout=15, stream=True)
+def is_playable_response(resp):
+    if resp.status_code >= 400:
+        return False
+    ctype = resp.headers.get("Content-Type", "").lower()
+    if "text/html" in ctype or "application/json" in ctype or "text/plain" in ctype:
+        return False
+    disp = resp.headers.get("Content-Disposition", "").lower()
+    path = urlparse(resp.url).path.lower()
+    return (
+        "video/" in ctype
+        or "audio/" in ctype
+        or "mpegurl" in ctype
+        or "octet-stream" in ctype
+        or "attachment" in disp
+        or path.endswith((".mp4", ".mp3", ".mkv", ".webm", ".m4a", ".m3u8"))
+    )
+
+
+def get_final_cdn_url(url, session, referer=None):
+    req_headers = {"Referer": referer} if referer else {}
+    resp = safe_get(session, url, headers=req_headers, timeout=15, stream=True)
     try:
+        if not is_playable_response(resp):
+            return None, ""
         return resp.url, resp.headers.get("Content-Type", "").lower()
     finally:
         resp.close()
@@ -346,19 +405,9 @@ def resolve_page_or_media(target_url):
         resp.raise_for_status()
         final_url = resp.url
         content_type = resp.headers.get("Content-Type", "").lower()
-        content_disp = resp.headers.get("Content-Disposition", "").lower()
         path = urlparse(final_url).path.lower()
 
-        is_direct_media = (
-            ("/verified/" in path and "text/html" not in content_type)
-            or "attachment" in content_disp
-            or "video/" in content_type
-            or "audio/" in content_type
-            or "octet-stream" in content_type
-            or path.endswith((".mp4", ".mp3", ".mkv", ".webm", ".m4a", ".m3u8"))
-        )
-
-        if is_direct_media:
+        if is_playable_response(resp):
             is_audio = "audio/" in content_type or path.endswith((".mp3", ".m4a"))
             return {
                 "page_url": target_url,
@@ -366,7 +415,7 @@ def resolve_page_or_media(target_url):
                 "stream_url": final_url,
                 "title": clean_text(unquote(os.path.basename(urlparse(final_url).path))) or "Resolved Media",
                 "thumbnail": None,
-                "verified_servers": [],
+                "verified_servers": [target_url] if "/verified/" in path else [],
                 "touch_links": [],
                 "other_links": [],
             }
@@ -376,6 +425,8 @@ def resolve_page_or_media(target_url):
         resp.close()
 
     verified_servers = extract_verified_links(html, final_url)
+    raw_soup = BeautifulSoup(html, "html.parser")
+    fallback_media = extract_fallback_media(raw_soup, html, final_url)
 
     soup = BeautifulSoup(html, "html.parser")
     for tag in soup(["style", "script", "link"]):
@@ -428,15 +479,21 @@ def resolve_page_or_media(target_url):
 
     direct_stream = None
     media_kind = "video"
-    for server in verified_servers[:3]:
+    for server in verified_servers[:5]:
         try:
-            direct_stream, ctype = get_final_cdn_url(server, session)
-            if "audio/" in ctype or ".mp3" in direct_stream.lower():
-                media_kind = "audio"
-            break
-        except Exception as e:
-            print(f"Server error ({server}): {e}")
-            direct_stream = None
+            cand, ctype = get_final_cdn_url(server, session, referer=final_url)
+            if cand:
+                direct_stream = cand
+                if "audio/" in ctype or ".mp3" in cand.lower() or ".m4a" in cand.lower():
+                    media_kind = "audio"
+                break
+        except Exception:
+            continue
+
+    if not direct_stream and fallback_media:
+        direct_stream = fallback_media
+        if any(direct_stream.lower().endswith(ext) for ext in (".mp3", ".m4a")):
+            media_kind = "audio"
 
     return {
         "page_url": target_url,
@@ -448,6 +505,11 @@ def resolve_page_or_media(target_url):
         "touch_links": touch_links,
         "other_links": other_links[:40],
     }
+
+
+def bump_room(room):
+    room["version"] = room.get("version", 0) + 1
+    ROOM_COND.notify_all()
 
 
 def ensure_host(room):
@@ -463,6 +525,7 @@ def ensure_host(room):
                 member["is_host"] = True
                 room["host_name"] = u["name"]
                 add_message(room, system=True, text=f"{u['name']} is now the host")
+                bump_room(room)
                 return True
     return False
 
@@ -476,7 +539,9 @@ def cleanup_rooms():
             for pid, m in room["members"].items()
             if now - m["last_seen"] < 45
         }
-        room["members"] = active_members
+        if len(active_members) != len(room["members"]):
+            room["members"] = active_members
+            bump_room(room)
         if not active_members:
             if now - room["last_active"] > 45:
                 stale.append(rid)
@@ -557,18 +622,22 @@ UI_TEMPLATE = """
         h1 { font-size: 20px; line-height: 1.4; overflow-wrap: anywhere; }
         h2 { font-size: 16px; margin: 24px 0 12px; }
 
-        .player { background: #000; border-radius: 12px; overflow: hidden; margin-bottom: 14px; position: relative; }
-        video { display: block; width: 100%; aspect-ratio: 16 / 9; max-height: 70vh; object-fit: contain; }
+        .player { background: #000; border-radius: 12px; overflow: hidden; margin-bottom: 14px; position: relative; min-height: 200px; }
+        video { display: block; width: 100%; aspect-ratio: 16 / 9; max-height: 70vh; object-fit: contain; background: #000; }
         .audio { background: #f2f2f2; padding: 16px; }
         audio { display: block; width: 100%; }
-        .sync-pill { position: absolute; top: 10px; right: 10px; background: rgba(15,15,15,0.78); color: #fff; font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 999px; pointer-events: none; }
+        .sync-pill { position: absolute; top: 10px; right: 10px; z-index: 4; background: rgba(15,15,15,0.78); color: #fff; font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 999px; pointer-events: none; }
 
-        .tap-overlay { position: absolute; inset: 0; z-index: 3; display: grid; place-items: center; background: rgba(0, 0, 0, 0.4); cursor: pointer; }
+        .tap-overlay { position: absolute; inset: 0; z-index: 3; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; background: rgba(0, 0, 0, 0.52); cursor: pointer; color: #fff; font-size: 13px; font-weight: 600; }
         .tap-overlay.floating { position: fixed; z-index: 70; }
         .tap-btn { width: 76px; height: 76px; border: 0; border-radius: 50%; background: rgba(255, 255, 255, 0.96); color: #0f0f0f; display: grid; place-items: center; cursor: pointer; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35); transition: transform 0.15s ease; }
         .tap-btn:hover { transform: scale(1.06); }
         .tap-btn:focus-visible { outline: 3px solid #fff; outline-offset: 4px; }
         .tap-btn svg { width: 34px; height: 34px; fill: #0f0f0f; stroke: #0f0f0f; margin-left: 4px; }
+
+        .host-switch-bar { display: flex; gap: 8px; margin: 12px 0; }
+        .host-switch-bar input { flex: 1; min-width: 0; height: 40px; padding: 0 14px; border: 1px solid #ccc; border-radius: 20px; font: inherit; font-size: 14px; outline: none; }
+        .host-switch-bar input:focus { border-color: #065fd4; }
 
         .touch-list { display: flex; flex-direction: column; gap: 10px; }
         .touch-link { display: flex; align-items: center; gap: 14px; min-width: 0; padding: 12px 14px; border-radius: 14px; background: #0f0f0f; color: #fff; transition: background 0.15s ease, transform 0.15s ease; -webkit-tap-highlight-color: transparent; outline: none; }
@@ -646,6 +715,7 @@ UI_TEMPLATE = """
         .msg.me { background: #0f0f0f; color: #fff; align-self: flex-end; }
         .msg.sys { background: transparent; color: #606060; font-size: 12px; align-self: center; padding: 2px 6px; }
         .msg b { display: block; font-size: 11px; opacity: 0.75; margin-bottom: 2px; }
+        .play-link-btn { display: inline-block; margin-left: 8px; padding: 2px 9px; border: 0; border-radius: 999px; background: #065fd4; color: #fff; font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; vertical-align: middle; }
         .chat-bar { display: flex; align-items: center; gap: 6px; padding: 8px; border-top: 1px solid #e5e5e5; background: #fff; }
         .chat-input-box { position: relative; flex: 1; min-width: 0; display: flex; align-items: center; }
         .chat-input-box input { width: 100%; height: 40px; padding: 0 42px 0 14px; border: 1px solid #ccc; border-radius: 20px; font: inherit; font-size: 14px; outline: none; }
@@ -859,6 +929,11 @@ UI_TEMPLATE = """
                     </div>
                 {% endif %}
 
+                <form class="host-switch-bar" id="hostSwitchForm" hidden>
+                    <input type="url" id="hostSwitchInput" placeholder="Paste new video or page URL to play in room..." required>
+                    <button type="submit" class="btn primary">Load</button>
+                </form>
+
                 <section class="chat-wrap" id="roomChatSection" hidden>
                     <div class="chat-messages" id="chatMessages"></div>
                     <form class="chat-bar" id="chatForm">
@@ -870,6 +945,17 @@ UI_TEMPLATE = """
                         </div>
                     </form>
                 </section>
+
+                <div id="serverOptions">
+                    {% if data.verified_servers %}
+                        <h2>Servers ({{ data.verified_servers|length }})</h2>
+                        <div class="actions">
+                            {% for srv in data.verified_servers %}
+                                <a class="btn server{% if loop.first and data.stream_url %} active{% endif %}" data-url="{{ srv }}" href="/watch?url={{ srv | urlencode }}" title="{{ srv }}"><svg><use href="#play"/></svg><span>Server {{ loop.index }}</span></a>
+                            {% endfor %}
+                        </div>
+                    {% endif %}
+                </div>
 
                 <div id="normalOptions">
                     {% if data.touch_links %}
@@ -884,15 +970,6 @@ UI_TEMPLATE = """
                                     </span>
                                     {% if t.size %}<span class="touch-size">{{ t.size }}</span>{% endif %}
                                 </a>
-                            {% endfor %}
-                        </div>
-                    {% endif %}
-
-                    {% if data.verified_servers %}
-                        <h2>Servers ({{ data.verified_servers|length }})</h2>
-                        <div class="actions">
-                            {% for srv in data.verified_servers %}
-                                <a class="btn server{% if loop.first and data.stream_url %} active{% endif %}" data-url="{{ srv }}" href="/watch?url={{ srv | urlencode }}" title="{{ srv }}"><svg><use href="#play"/></svg><span>Server {{ loop.index }}</span></a>
                             {% endfor %}
                         </div>
                     {% endif %}
@@ -1008,7 +1085,8 @@ UI_TEMPLATE = """
         }
 
         function showTapToPlay(err) {
-            if (!err || err.name !== "NotAllowedError" || $("tapPlay")) return;
+            if (err && err.name && err.name !== "NotAllowedError") return;
+            if ($("tapPlay")) return;
             const inPlayer = player && !player.hidden;
             const overlay = document.createElement("div");
             overlay.id = "tapPlay";
@@ -1018,7 +1096,9 @@ UI_TEMPLATE = """
             btn.className = "tap-btn";
             btn.setAttribute("aria-label", "Play");
             btn.innerHTML = '<svg><use href="#play"/></svg>';
-            overlay.appendChild(btn);
+            const label = document.createElement("span");
+            label.textContent = "Tap to play";
+            overlay.append(btn, label);
             const start = () => {
                 const m = getMediaEl();
                 if (m) m.play().catch(() => {});
@@ -1030,26 +1110,57 @@ UI_TEMPLATE = """
             btn.focus({ preventScroll: true });
         }
 
-        async function recoverStreamFromPage(pageUrl, mediaEl) {
-            if (!pageUrl || !mediaEl || mediaEl.dataset.recovered === "1") return;
-            mediaEl.dataset.recovered = "1";
-            try {
-                const res = await fetch("/stream?url=" + encodeURIComponent(pageUrl));
-                const fresh = await res.json();
-                if (res.ok && fresh.stream_url) {
-                    roomState.lastStreamUrl = fresh.stream_url;
-                    if (PAGE_DATA) PAGE_DATA.stream_url = fresh.stream_url;
-                    attachSource(mediaEl, fresh.stream_url);
+        async function recoverStream(streamUrl, pageUrl, verifiedServers, mediaEl) {
+            if (!mediaEl) return;
+            const stage = Number(mediaEl.dataset.recoverStage || "0");
+            const fallbackList = Array.isArray(verifiedServers) ? verifiedServers : [];
+            const resumeTime = mediaEl.currentTime || 0;
+
+            if (stage === 0 && pageUrl) {
+                mediaEl.dataset.recoverStage = "1";
+                try {
+                    const res = await fetch("/stream?url=" + encodeURIComponent(pageUrl));
+                    const fresh = await res.json();
+                    if (res.ok && fresh.stream_url && fresh.stream_url !== streamUrl) {
+                        roomState.lastStreamUrl = fresh.stream_url;
+                        if (PAGE_DATA) PAGE_DATA.stream_url = fresh.stream_url;
+                        attachSource(mediaEl, fresh.stream_url);
+                        mediaEl.addEventListener("loadedmetadata", () => {
+                            if (resumeTime > 0 && isFinite(resumeTime)) {
+                                try { mediaEl.currentTime = resumeTime; } catch (e) {}
+                            }
+                        }, { once: true });
+                        mediaEl.play().catch(showTapToPlay);
+                        return;
+                    }
+                } catch (e) {}
+            }
+
+            const srvIdx = stage === 0 ? 0 : stage - 1;
+            if (srvIdx < fallbackList.length) {
+                mediaEl.dataset.recoverStage = String(srvIdx + 2);
+                const directVerified = fallbackList[srvIdx];
+                if (directVerified && directVerified !== mediaEl.src) {
+                    attachSource(mediaEl, directVerified);
+                    mediaEl.addEventListener("loadedmetadata", () => {
+                        if (resumeTime > 0 && isFinite(resumeTime)) {
+                            try { mediaEl.currentTime = resumeTime; } catch (e) {}
+                        }
+                    }, { once: true });
                     mediaEl.play().catch(showTapToPlay);
                 }
-            } catch (e) {}
+            }
         }
 
-        function bindMediaRecovery(media, pageUrl) {
-            if (!media || !pageUrl) return;
+        function bindMediaRecovery(media, streamUrl, pageUrl, verifiedServers) {
+            if (!media) return;
             media.addEventListener("error", () => {
-                recoverStreamFromPage(pageUrl, media);
-            }, { once: true });
+                recoverStream(streamUrl, pageUrl, verifiedServers, media);
+            });
+            media.addEventListener("playing", () => {
+                const tap = $("tapPlay");
+                if (tap) tap.remove();
+            });
         }
 
         (function initMedia() {
@@ -1057,7 +1168,8 @@ UI_TEMPLATE = """
             if (m && PAGE_DATA && PAGE_DATA.stream_url) {
                 attachSource(m, PAGE_DATA.stream_url);
                 bindHostMediaEvents(m);
-                bindMediaRecovery(m, PAGE_DATA.page_url);
+                bindMediaRecovery(m, PAGE_DATA.stream_url, PAGE_DATA.page_url, PAGE_DATA.verified_servers);
+                m.play().catch(showTapToPlay);
             }
         })();
 
@@ -1087,7 +1199,8 @@ UI_TEMPLATE = """
             player.hidden = false;
             media.play().catch(showTapToPlay);
             bindHostMediaEvents(media);
-            bindMediaRecovery(media, data.page_url || roomState.pageUrl || (PAGE_DATA && PAGE_DATA.page_url));
+            const vServers = data.verified_servers || roomState.verifiedServers || (PAGE_DATA && PAGE_DATA.verified_servers) || [];
+            bindMediaRecovery(media, data.stream_url, data.page_url || roomState.pageUrl || (PAGE_DATA && PAGE_DATA.page_url), vServers);
             const mediaActs = $("mediaActions");
             if (mediaActs && !roomState.id) mediaActs.hidden = false;
             const url = $("url");
@@ -1098,6 +1211,28 @@ UI_TEMPLATE = """
                 PAGE_DATA.stream_url = data.stream_url;
                 PAGE_DATA.media_kind = data.media_kind;
                 if (data.page_url) PAGE_DATA.page_url = data.page_url;
+                if (data.verified_servers) PAGE_DATA.verified_servers = data.verified_servers;
+            }
+        }
+
+        async function loadAndPlayUrl(targetUrl, shouldBroadcast) {
+            if (!targetUrl) return;
+            const request = ++latest;
+            try {
+                const response = await fetch("/stream?url=" + encodeURIComponent(targetUrl));
+                const data = await response.json();
+                if (request !== latest) return;
+                if (!response.ok) throw new Error(data.error || "Could not load stream");
+                data.page_url = targetUrl;
+                roomState.lastStreamUrl = data.stream_url;
+                roomState.pageUrl = targetUrl;
+                if (data.verified_servers) roomState.verifiedServers = data.verified_servers;
+                play(data);
+                if (shouldBroadcast && roomState.id && roomState.isHost) {
+                    pushHostControl(true);
+                }
+            } catch (e) {
+                alert(e.message || "Could not load stream");
             }
         }
 
@@ -1134,20 +1269,8 @@ UI_TEMPLATE = """
             button.addEventListener("click", async (event) => {
                 event.preventDefault();
                 if (roomState.id && !roomState.isHost) return;
-                const request = ++latest;
-                try {
-                    const response = await fetch("/stream?url=" + encodeURIComponent(button.dataset.url));
-                    const data = await response.json();
-                    if (request !== latest) return;
-                    if (!response.ok) throw new Error(data.error);
-                    data.page_url = button.dataset.url;
-                    play(data);
-                    servers.forEach((s) => s.classList.toggle("active", s === button));
-                    if (roomState.id && roomState.isHost) {
-                        roomState.pageUrl = button.dataset.url;
-                        pushHostControl(true);
-                    }
-                } catch (e) {}
+                servers.forEach((s) => s.classList.toggle("active", s === button));
+                await loadAndPlayUrl(button.dataset.url, true);
             });
         });
 
@@ -1376,6 +1499,7 @@ UI_TEMPLATE = """
             isHost: false,
             lastMsgId: 0,
             syncTimer: null,
+            eventSource: null,
             syncing: false,
             micOn: false,
             speakerOn: true,
@@ -1385,8 +1509,10 @@ UI_TEMPLATE = """
             outboxMsgs: [],
             lastStreamUrl: PAGE_DATA ? PAGE_DATA.stream_url : null,
             pageUrl: PAGE_DATA ? PAGE_DATA.page_url : null,
+            verifiedServers: PAGE_DATA ? (PAGE_DATA.verified_servers || []) : [],
             applyingRemote: false,
-            lastSeekAt: 0
+            lastSeekAt: 0,
+            pendingRemoteState: null
         };
 
         function closeAllOverlays() {
@@ -1484,7 +1610,7 @@ UI_TEMPLATE = """
                 localStorage.setItem("sb_nick", nick);
 
                 const m = getMediaEl();
-                const actuallyPlaying = m ? (!m.paused && !m.ended && m.readyState >= 3) : true;
+                const actuallyPlaying = m ? (!m.paused && !m.ended) : true;
                 try {
                     const res = await fetch("/api/rooms", {
                         method: "POST",
@@ -1493,6 +1619,7 @@ UI_TEMPLATE = """
                             title: PAGE_DATA ? PAGE_DATA.title : "Watch Room",
                             page_url: PAGE_DATA ? PAGE_DATA.page_url : null,
                             stream_url: PAGE_DATA ? PAGE_DATA.stream_url : null,
+                            verified_servers: PAGE_DATA ? (PAGE_DATA.verified_servers || []) : [],
                             media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video",
                             thumbnail: PAGE_DATA ? PAGE_DATA.thumbnail : null,
                             host_name: nick,
@@ -1576,33 +1703,84 @@ UI_TEMPLATE = """
         }
 
         function restorePlayback(state) {
-            if (!state.stream_url) {
+            if (state.page_url) roomState.pageUrl = state.page_url;
+            if (Array.isArray(state.verified_servers)) roomState.verifiedServers = state.verified_servers;
+            const initialUrl = state.stream_url || (roomState.verifiedServers && roomState.verifiedServers[0]);
+            if (!initialUrl) {
                 roomState.hostReady = true;
                 return;
             }
             const start = performance.now();
-            roomState.lastStreamUrl = state.stream_url;
-            roomState.pageUrl = state.page_url || roomState.pageUrl;
+            roomState.lastStreamUrl = state.stream_url || initialUrl;
+            roomState.pendingRemoteState = state;
             play({
-                stream_url: state.stream_url,
+                stream_url: initialUrl,
                 media_kind: state.media_kind,
-                page_url: state.page_url
+                page_url: state.page_url,
+                verified_servers: roomState.verifiedServers
             });
             const m = getMediaEl();
-            m.addEventListener("loadedmetadata", () => {
+            const syncOnReady = () => {
                 roomState.applyingRemote = true;
-                const passed = state.playing ? state.age + (performance.now() - start) / 1000 : 0;
-                const target = state.time + passed;
+                const latestState = roomState.pendingRemoteState || state;
+                const passed = latestState.playing ? (latestState.age || 0) + (performance.now() - start) / 1000 : 0;
+                const target = (latestState.time || 0) + passed;
                 if (isFinite(target) && target > 0) {
                     try {
                         m.currentTime = target;
                         roomState.lastSeekAt = performance.now();
                     } catch (e) {}
                 }
-                if (!state.playing) m.pause();
+                if (latestState.playing) {
+                    m.play().catch(showTapToPlay);
+                } else {
+                    m.pause();
+                }
                 roomState.hostReady = true;
                 setTimeout(() => { roomState.applyingRemote = false; }, 600);
-            }, { once: true });
+            };
+            if (m.readyState >= 1) syncOnReady();
+            else m.addEventListener("loadedmetadata", syncOnReady, { once: true });
+        }
+
+        function updateRoomRoleUI() {
+            $("roomHeaderActions").hidden = false;
+            $("deleteRoomBtn").hidden = !roomState.isHost;
+            const normalOpts = $("normalOptions");
+            if (normalOpts) normalOpts.hidden = true;
+            const serverOpts = $("serverOptions");
+            if (serverOpts) serverOpts.hidden = !roomState.isHost;
+            const switchBar = $("hostSwitchForm");
+            if (switchBar) switchBar.hidden = !roomState.isHost;
+            const mediaActs = $("mediaActions");
+            if (mediaActs) mediaActs.hidden = true;
+            const chatSec = $("roomChatSection");
+            if (chatSec) chatSec.hidden = false;
+            const pill = $("syncPill");
+            if (pill) {
+                pill.hidden = false;
+                pill.textContent = roomState.isHost ? "Hosting" : "Synced";
+            }
+        }
+
+        function startEventStream() {
+            if (roomState.eventSource) {
+                try { roomState.eventSource.close(); } catch (e) {}
+                roomState.eventSource = null;
+            }
+            if (!roomState.id || !roomState.token || !window.EventSource) return;
+            const es = new EventSource(
+                "/api/rooms/" + encodeURIComponent(roomState.id) + "/events?token=" + encodeURIComponent(roomState.token)
+            );
+            roomState.eventSource = es;
+            es.onmessage = () => {
+                syncRoomTick();
+            };
+            es.onerror = () => {
+                if (es.readyState === EventSource.CLOSED) {
+                    roomState.eventSource = null;
+                }
+            };
         }
 
         function enterRoom(data, created) {
@@ -1616,30 +1794,18 @@ UI_TEMPLATE = """
             roomState.isHost = isHost;
             roomState.lastMsgId = 0;
             roomState.lastSeekAt = 0;
-            if (room.state && room.state.page_url) {
-                roomState.pageUrl = room.state.page_url;
+            if (room.state) {
+                if (room.state.page_url) roomState.pageUrl = room.state.page_url;
+                if (Array.isArray(room.state.verified_servers)) roomState.verifiedServers = room.state.verified_servers;
             }
 
             const urlObj = new URL(window.location.href);
             urlObj.searchParams.set("room", room.id);
             history.replaceState(null, "", urlObj.toString());
 
-            $("roomHeaderActions").hidden = false;
-            $("deleteRoomBtn").hidden = !isHost;
-            const normalOpts = $("normalOptions");
-            if (normalOpts) normalOpts.hidden = true;
-            const mediaActs = $("mediaActions");
-            if (mediaActs) mediaActs.hidden = true;
-            const chatSec = $("roomChatSection");
-            if (chatSec) chatSec.hidden = false;
+            updateRoomRoleUI();
             const titleEl = $("mediaTitle");
             if (titleEl && room.title) titleEl.textContent = room.title;
-
-            const pill = $("syncPill");
-            if (pill) {
-                pill.hidden = false;
-                pill.textContent = isHost ? "Hosting" : "Synced";
-            }
 
             if (!created) restorePlayback(room.state);
 
@@ -1647,7 +1813,8 @@ UI_TEMPLATE = """
             renderMessages(room.messages || []);
 
             if (roomState.syncTimer) clearInterval(roomState.syncTimer);
-            roomState.syncTimer = setInterval(syncRoomTick, 1500);
+            roomState.syncTimer = setInterval(syncRoomTick, 1200);
+            startEventStream();
             syncRoomTick();
         }
 
@@ -1673,6 +1840,10 @@ UI_TEMPLATE = """
 
         function exitRoomLocal(alertMsg) {
             if (roomState.syncTimer) clearInterval(roomState.syncTimer);
+            if (roomState.eventSource) {
+                try { roomState.eventSource.close(); } catch (e) {}
+                roomState.eventSource = null;
+            }
             const oldId = roomState.id;
             if (oldId) {
                 try { sessionStorage.removeItem("sb_room_" + oldId); } catch (e) {}
@@ -1690,6 +1861,10 @@ UI_TEMPLATE = """
             $("roomHeaderActions").hidden = true;
             const normalOpts = $("normalOptions");
             if (normalOpts) normalOpts.hidden = false;
+            const serverOpts = $("serverOptions");
+            if (serverOpts) serverOpts.hidden = false;
+            const switchBar = $("hostSwitchForm");
+            if (switchBar) switchBar.hidden = true;
             const mediaActs = $("mediaActions");
             if (mediaActs) mediaActs.hidden = !(PAGE_DATA && PAGE_DATA.stream_url);
             const chatSec = $("roomChatSection");
@@ -1701,6 +1876,18 @@ UI_TEMPLATE = """
 
             if (alertMsg) alert(alertMsg);
             if (INIT_ROOM) window.location.href = "/";
+        }
+
+        if ($("hostSwitchForm")) {
+            $("hostSwitchForm").addEventListener("submit", async (e) => {
+                e.preventDefault();
+                if (!roomState.id || !roomState.isHost) return;
+                const input = $("hostSwitchInput");
+                const rawUrl = input.value.trim();
+                if (!rawUrl) return;
+                input.value = "";
+                await loadAndPlayUrl(rawUrl, true);
+            });
         }
 
         function bindHostMediaEvents(media) {
@@ -1719,12 +1906,13 @@ UI_TEMPLATE = """
 
         function currentHostState() {
             const m = getMediaEl();
-            const actuallyPlaying = m ? (!m.paused && !m.ended && m.readyState >= 3) : true;
+            const actuallyPlaying = m ? (!m.paused && !m.ended) : true;
             return {
                 playing: actuallyPlaying,
                 time: m ? m.currentTime : 0,
                 stream_url: PAGE_DATA ? PAGE_DATA.stream_url : roomState.lastStreamUrl,
                 page_url: PAGE_DATA ? PAGE_DATA.page_url : roomState.pageUrl,
+                verified_servers: PAGE_DATA ? (PAGE_DATA.verified_servers || []) : roomState.verifiedServers,
                 media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video",
                 thumbnail: PAGE_DATA ? PAGE_DATA.thumbnail : null
             };
@@ -1798,18 +1986,24 @@ UI_TEMPLATE = """
         }
 
         function applyRemotePlayback(state) {
+            roomState.pendingRemoteState = state;
             if (state.page_url) roomState.pageUrl = state.page_url;
+            if (Array.isArray(state.verified_servers)) roomState.verifiedServers = state.verified_servers;
             if (state.stream_url && state.stream_url !== roomState.lastStreamUrl) {
-                roomState.lastStreamUrl = state.stream_url;
-                play({
-                    stream_url: state.stream_url,
-                    media_kind: state.media_kind || "video",
-                    page_url: state.page_url
-                });
+                restorePlayback(state);
                 return;
             }
             const m = getMediaEl();
-            if (!m || m.readyState < 2) return;
+            if (!m) return;
+
+            if (state.playing && m.paused) {
+                m.play().catch(showTapToPlay);
+            } else if (!state.playing && !m.paused) {
+                m.playbackRate = 1.0;
+                m.pause();
+            }
+
+            if (m.readyState < 1) return;
 
             roomState.applyingRemote = true;
             const elapsed = state.playing ? Math.max(0, state.age || 0) : 0;
@@ -1820,25 +2014,19 @@ UI_TEMPLATE = """
             const now = performance.now();
 
             if (!m.seeking && isFinite(targetTime)) {
-                if (absDiff > 3.5 && (now - roomState.lastSeekAt > 4000 || !state.playing)) {
+                if (absDiff > 2.5 && (now - roomState.lastSeekAt > 2500 || !state.playing)) {
                     try {
                         m.currentTime = targetTime;
                         roomState.lastSeekAt = now;
                         m.playbackRate = 1.0;
                     } catch (e) {}
-                } else if (state.playing && absDiff > 0.7 && absDiff <= 3.5) {
-                    m.playbackRate = diff > 0 ? 1.06 : 0.94;
+                } else if (state.playing && absDiff > 0.6 && absDiff <= 2.5) {
+                    m.playbackRate = diff > 0 ? 1.05 : 0.95;
                 } else if (m.playbackRate !== 1.0) {
                     m.playbackRate = 1.0;
                 }
             }
 
-            if (state.playing && m.paused) {
-                m.play().catch(showTapToPlay);
-            } else if (!state.playing && !m.paused) {
-                m.playbackRate = 1.0;
-                m.pause();
-            }
             setTimeout(() => { roomState.applyingRemote = false; }, 500);
         }
 
@@ -1860,9 +2048,7 @@ UI_TEMPLATE = """
             if (me && me.is_host && !roomState.isHost) {
                 roomState.isHost = true;
                 roomState.hostReady = true;
-                $("deleteRoomBtn").hidden = false;
-                const pill = $("syncPill");
-                if (pill) pill.textContent = "Hosting";
+                updateRoomRoleUI();
             }
 
             $("memberBadge").textContent = entries.length;
@@ -1902,6 +2088,11 @@ UI_TEMPLATE = """
             });
         }
 
+        function extractFirstUrl(text) {
+            const m = String(text || "").match(/https?:\/\/[^\s<>"']+/i);
+            return m ? m[0].replace(/[),.;!?]+$/, "") : null;
+        }
+
         function renderMessages(msgs) {
             if (!msgs.length) return;
             const box = $("chatMessages");
@@ -1914,7 +2105,16 @@ UI_TEMPLATE = """
                     div.textContent = m.text;
                 } else {
                     div.className = "msg" + (m.peer_id === roomState.peerId ? " me" : "");
-                    div.innerHTML = `<b>${escapeHtml(m.name)}</b>${escapeHtml(m.text)}`;
+                    div.innerHTML = `<b>${escapeHtml(m.name)}</b><span>${escapeHtml(m.text)}</span>`;
+                    const foundUrl = extractFirstUrl(m.text);
+                    if (foundUrl && roomState.isHost) {
+                        const pBtn = document.createElement("button");
+                        pBtn.type = "button";
+                        pBtn.className = "play-link-btn";
+                        pBtn.textContent = "Play";
+                        pBtn.addEventListener("click", () => loadAndPlayUrl(foundUrl, true));
+                        div.appendChild(pBtn);
+                    }
                 }
                 box.appendChild(div);
             });
@@ -2003,7 +2203,12 @@ UI_TEMPLATE = """
 
         function createPeerConnection(remoteId, initiator) {
             if (roomState.peers[remoteId]) return roomState.peers[remoteId];
-            const pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+            const pc = new RTCPeerConnection({
+                iceServers: [
+                    { urls: "stun:stun.l.google.com:19302" },
+                    { urls: "stun:stun1.l.google.com:19302" }
+                ]
+            });
             roomState.peers[remoteId] = pc;
             pc.queued = [];
 
@@ -2020,6 +2225,7 @@ UI_TEMPLATE = """
                     audio = document.createElement("audio");
                     audio.id = "audio_" + remoteId;
                     audio.autoplay = true;
+                    audio.setAttribute("playsinline", "");
                     $("remoteAudios").appendChild(audio);
                 }
                 audio.srcObject = (e.streams && e.streams[0]) || new MediaStream([e.track]);
@@ -2031,8 +2237,15 @@ UI_TEMPLATE = """
                 pc.audioSender = pc.addTransceiver("audio", { direction: "sendrecv" }).sender;
                 sendMic(pc);
                 pc.createOffer()
-                    .then((offer) => pc.setLocalDescription(offer))
-                    .then(() => roomState.outboxSignals.push({ to: remoteId, type: "offer", sdp: serializeDesc(pc.localDescription) }))
+                    .then((offer) => {
+                        if (roomState.peers[remoteId] !== pc) return;
+                        return pc.setLocalDescription(offer);
+                    })
+                    .then(() => {
+                        if (roomState.peers[remoteId] === pc && pc.localDescription) {
+                            roomState.outboxSignals.push({ to: remoteId, type: "offer", sdp: serializeDesc(pc.localDescription) });
+                        }
+                    })
                     .catch(() => {});
             }
             return pc;
@@ -2051,6 +2264,7 @@ UI_TEMPLATE = """
                         continue;
                     }
                     await pc.setRemoteDescription(sig.sdp);
+                    if (roomState.peers[sig.from] !== pc) continue;
                     if (sig.type === "offer") {
                         const transceiver = pc.getTransceivers()[0];
                         if (transceiver) {
@@ -2058,8 +2272,12 @@ UI_TEMPLATE = """
                             pc.audioSender = transceiver.sender;
                             sendMic(pc);
                         }
-                        await pc.setLocalDescription(await pc.createAnswer());
-                        roomState.outboxSignals.push({ to: sig.from, type: "answer", sdp: serializeDesc(pc.localDescription) });
+                        const answer = await pc.createAnswer();
+                        if (roomState.peers[sig.from] !== pc) continue;
+                        await pc.setLocalDescription(answer);
+                        if (roomState.peers[sig.from] === pc) {
+                            roomState.outboxSignals.push({ to: sig.from, type: "answer", sdp: serializeDesc(pc.localDescription) });
+                        }
                     }
                     for (const candidate of pc.queued.splice(0)) await pc.addIceCandidate(candidate);
                 } catch (e) {}
@@ -2226,12 +2444,15 @@ def stream():
         return jsonify(error="Invalid URL"), 400
     try:
         data = resolve_page_or_media(url)
-    except Exception as e:
-        print(f"Stream error: {e}")
+    except Exception:
         return jsonify(error="Could not load this server"), 502
     if not data["stream_url"]:
         return jsonify(error="No media found"), 404
-    return jsonify(stream_url=data["stream_url"], media_kind=data["media_kind"])
+    return jsonify(
+        stream_url=data["stream_url"],
+        media_kind=data["media_kind"],
+        verified_servers=data.get("verified_servers") or [],
+    )
 
 
 @app.route("/watch")
@@ -2254,7 +2475,7 @@ def watch(direct_url=None):
                 "stream_url": None,
                 "title": room["title"],
                 "thumbnail": room.get("thumbnail"),
-                "verified_servers": [],
+                "verified_servers": room["state"].get("verified_servers") or [],
                 "touch_links": [],
                 "other_links": [],
             }
@@ -2285,12 +2506,19 @@ def number(value):
 def make_state(data, old, now):
     url = data.get("stream_url")
     page_url = data.get("page_url")
+    raw_servers = data.get("verified_servers")
+    servers_list = (
+        [s for s in raw_servers if is_web_url(s)][:10]
+        if isinstance(raw_servers, list)
+        else old.get("verified_servers", [])
+    )
     return {
         "playing": bool(data.get("playing", True)),
         "time": number(data.get("time")),
         "updated_at": now,
         "stream_url": url if is_web_url(url) else old.get("stream_url"),
         "page_url": page_url if is_web_url(page_url) else old.get("page_url"),
+        "verified_servers": servers_list,
         "media_kind": "audio" if data.get("media_kind") == "audio" else "video",
     }
 
@@ -2373,6 +2601,7 @@ def api_create_room():
         "host_name": name,
         "created_at": now,
         "last_active": now,
+        "version": 1,
         "state": make_state(body, {}, now),
         "users": {token: {"pid": uuid.uuid4().hex[:10], "name": name, "host": True}},
         "members": {},
@@ -2424,7 +2653,44 @@ def api_join_room(room_id):
         user["name"] = text_of(body.get("name"), 24, user["name"])
         touch(room, user)
         add_message(room, system=True, text=f"{user['name']} joined")
+        bump_room(room)
         return entry(room, token)
+
+
+@app.route("/api/rooms/<room_id>/events")
+def api_room_events(room_id):
+    token = request.args.get("token", "")
+    with ROOMS_LOCK:
+        room = ROOMS.get(room_id)
+        if not room or not find_user(room, {"token": token}):
+            return jsonify(error="Not allowed"), 403
+
+    def stream_events():
+        last_ver = -1
+        while True:
+            with ROOM_COND:
+                room = ROOMS.get(room_id)
+                if not room:
+                    yield "data: {\"closed\":true}\n\n"
+                    break
+                if room.get("version", 0) == last_ver:
+                    ROOM_COND.wait(timeout=15)
+                room = ROOMS.get(room_id)
+                if not room:
+                    yield "data: {\"closed\":true}\n\n"
+                    break
+                cur_ver = room.get("version", 0)
+                if cur_ver != last_ver:
+                    last_ver = cur_ver
+                    yield f"data: {json.dumps({'v': cur_ver})}\n\n"
+                else:
+                    yield ": ping\n\n"
+
+    return Response(
+        stream_with_context(stream_events()),
+        mimetype="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.route("/api/rooms/<room_id>/sync", methods=["POST"])
@@ -2441,12 +2707,24 @@ def api_sync_room(room_id):
         user = find_user(room, body)
         if not user:
             return jsonify(error="Not allowed"), 403
-        touch(room, user, bool(body.get("mic")))
         pid = user["pid"]
+        prev_mic = room["members"].get(pid, {}).get("mic", False)
+        cur_mic = bool(body.get("mic"))
+        touch(room, user, cur_mic)
+
+        changed = prev_mic != cur_mic
 
         host_state = body.get("host_state")
         if user["host"] and isinstance(host_state, dict):
-            room["state"] = make_state(host_state, room["state"], time.time())
+            old_state = room["state"]
+            new_state = make_state(host_state, old_state, time.time())
+            if (
+                new_state["playing"] != old_state.get("playing")
+                or new_state["stream_url"] != old_state.get("stream_url")
+                or abs(new_state["time"] - old_state.get("time", 0)) > 1.2
+            ):
+                changed = True
+            room["state"] = new_state
             if is_web_url(host_state.get("thumbnail")):
                 room["thumbnail"] = host_state["thumbnail"]
 
@@ -2454,12 +2732,17 @@ def api_sync_room(room_id):
             message = text_of(text, 400)
             if message:
                 add_message(room, peer_id=pid, name=user["name"], text=message)
+                changed = True
 
         for sig in list(body.get("signals") or [])[:120]:
             if isinstance(sig, dict) and sig.get("to") in room["members"]:
                 queue = room["signals"].setdefault(sig["to"], [])
                 queue.append(dict(sig, **{"from": pid}))
                 del queue[:-150]
+                changed = True
+
+        if changed:
+            bump_room(room)
 
         last = int(number(body.get("last_msg_id")))
         return jsonify(
@@ -2493,6 +2776,7 @@ def api_kick_member(room_id):
             room["members"].pop(target_pid, None)
             room["signals"].pop(target_pid, None)
             add_message(room, system=True, text=f"{kicked_user['name']} was removed")
+            bump_room(room)
     return jsonify(ok=True)
 
 
@@ -2505,6 +2789,7 @@ def api_leave_room(room_id):
         if user and room["members"].pop(user["pid"], None):
             room["signals"].pop(user["pid"], None)
             add_message(room, system=True, text=f"{user['name']} left")
+            bump_room(room)
             if not ensure_host(room):
                 ROOMS.pop(room_id, None)
     return jsonify(ok=True)
@@ -2521,9 +2806,10 @@ def api_delete_room(room_id):
         if not user or not user["host"]:
             return jsonify(error="Only host can delete room"), 403
         ROOMS.pop(room_id, None)
+        ROOM_COND.notify_all()
     return jsonify(ok=True)
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=port, threaded=True)
