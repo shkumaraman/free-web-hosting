@@ -56,6 +56,7 @@ SIZE_RE = re.compile(r"(\d+(?:\.\d+)?\s*(?:[KMGT]i?B|bytes))", re.IGNORECASE)
 TOUCH_GENERIC = re.compile(
     r"^(video\s*)?(download\s*)?(link|server|watch|play)?\s*\d*$", re.IGNORECASE
 )
+BAD_IMG_RE = re.compile(r"(logo|icon|avatar|favicon|spinner|loader|pixel|1x1)", re.IGNORECASE)
 
 
 def clean_text(text):
@@ -124,20 +125,49 @@ def read_html(resp, max_bytes=524288):
 
 
 def extract_thumbnail(soup, base_url):
-    for attr, key in (("property", "og:image"), ("name", "twitter:image")):
+    meta_specs = (
+        ("property", "og:image"),
+        ("name", "og:image"),
+        ("property", "og:image:secure_url"),
+        ("name", "twitter:image"),
+        ("property", "twitter:image"),
+        ("itemprop", "image"),
+    )
+    for attr, key in meta_specs:
         tag = soup.find("meta", attrs={attr: key})
         if tag and tag.get("content"):
             cand = urljoin(base_url, tag["content"].strip())
             if is_web_url(cand):
                 return cand
-    for img in soup.find_all("img", src=True):
-        src = img["src"].strip()
-        if not src or src.startswith("data:"):
-            continue
-        cand = urljoin(base_url, src)
+    link_img = soup.find("link", rel=lambda r: r and "image_src" in r)
+    if link_img and link_img.get("href"):
+        cand = urljoin(base_url, link_img["href"].strip())
         if is_web_url(cand):
             return cand
-    return ""
+    for vid in soup.find_all("video", poster=True):
+        poster = vid["poster"].strip()
+        if poster and not poster.startswith("data:"):
+            cand = urljoin(base_url, poster)
+            if is_web_url(cand):
+                return cand
+    fallback_img = ""
+    for img in soup.find_all("img"):
+        src = ""
+        for attr in ("data-src", "data-original", "data-lazy-src", "src"):
+            val = (img.get(attr) or "").strip()
+            if val and not val.startswith("data:"):
+                src = val
+                break
+        if not src:
+            continue
+        cand = urljoin(base_url, src)
+        if not is_web_url(cand):
+            continue
+        if not fallback_img:
+            fallback_img = cand
+        if not BAD_IMG_RE.search(cand):
+            return cand
+    return fallback_img
 
 
 def fetch_sitemap(sitemap_url):
@@ -246,14 +276,14 @@ def fetch_page_meta(url, max_bytes=262144):
                     t = clean_text(soup.title.string)
                     if t:
                         TITLE_CACHE[url] = t
-                if url not in THUMB_CACHE:
+                if not THUMB_CACHE.get(url):
                     THUMB_CACHE[url] = extract_thumbnail(soup, resp.url)
     finally:
         resp.close()
 
 
 def page_card(url):
-    if not TITLE_CACHE.get(url) or url not in THUMB_CACHE:
+    if not TITLE_CACHE.get(url) or not THUMB_CACHE.get(url):
         try:
             fetch_page_meta(url)
         except Exception as e:
@@ -337,9 +367,10 @@ def get_final_cdn_url(url, session):
         resp.close()
 
 
-def resolve_page_or_media(target_url):
+def resolve_page_or_media(target_url, hint_thumb=None):
     session = requests.Session()
     session.headers.update(HEADERS)
+    valid_hint = hint_thumb if is_web_url(hint_thumb) else None
 
     resp = safe_get(session, target_url, timeout=15, stream=True)
     try:
@@ -360,12 +391,23 @@ def resolve_page_or_media(target_url):
 
         if is_direct_media:
             is_audio = "audio/" in content_type or path.endswith((".mp3", ".m4a"))
+            cached_thumb = (
+                THUMB_CACHE.get(target_url)
+                or THUMB_CACHE.get(final_url)
+                or valid_hint
+                or None
+            )
+            if cached_thumb:
+                THUMB_CACHE[target_url] = cached_thumb
+                THUMB_CACHE[final_url] = cached_thumb
             return {
                 "page_url": target_url,
                 "media_kind": "audio" if is_audio else "video",
                 "stream_url": final_url,
-                "title": clean_text(unquote(os.path.basename(urlparse(final_url).path))) or "Resolved Media",
-                "thumbnail": None,
+                "title": TITLE_CACHE.get(target_url)
+                or clean_text(unquote(os.path.basename(urlparse(final_url).path)))
+                or "Resolved Media",
+                "thumbnail": cached_thumb,
                 "verified_servers": [],
                 "touch_links": [],
                 "other_links": [],
@@ -379,6 +421,8 @@ def resolve_page_or_media(target_url):
 
     soup = BeautifulSoup(html, "html.parser")
     for tag in soup(["style", "script", "link"]):
+        if tag.name == "link" and "image_src" in (tag.get("rel") or []):
+            continue
         tag.decompose()
 
     title = (
@@ -391,11 +435,24 @@ def resolve_page_or_media(target_url):
         TITLE_CACHE[target_url] = title
         TITLE_CACHE[final_url] = title
 
-    thumbnail = extract_thumbnail(soup, final_url) or None
-    THUMB_CACHE[target_url] = thumbnail or ""
-    THUMB_CACHE[final_url] = thumbnail or ""
+    thumbnail = (
+        extract_thumbnail(soup, final_url)
+        or THUMB_CACHE.get(target_url)
+        or THUMB_CACHE.get(final_url)
+        or valid_hint
+        or None
+    )
+    if thumbnail:
+        THUMB_CACHE[target_url] = thumbnail
+        THUMB_CACHE[final_url] = thumbnail
 
     touch_links = extract_touch_links(soup, final_url)
+    for t in touch_links:
+        if thumbnail and not THUMB_CACHE.get(t["href"]):
+            THUMB_CACHE[t["href"]] = thumbnail
+        if t["label"] and not TITLE_CACHE.get(t["href"]):
+            TITLE_CACHE[t["href"]] = t["label"]
+
     touch_hrefs = {t["href"] for t in touch_links}
 
     base_domain = urlparse(final_url).netloc
@@ -418,11 +475,22 @@ def resolve_page_or_media(target_url):
             seen.add(u)
             if text and text != u:
                 TITLE_CACHE[u] = text
+            img_tag = a.find("img")
+            inline_thumb = ""
+            if img_tag:
+                for attr in ("data-src", "data-original", "src"):
+                    v = (img_tag.get(attr) or "").strip()
+                    if v and not v.startswith("data:"):
+                        cand = urljoin(final_url, v)
+                        if is_web_url(cand):
+                            inline_thumb = cand
+                            THUMB_CACHE[u] = cand
+                            break
             other_links.append(
                 {
                     "href": u,
                     "text": text or u,
-                    "thumb": THUMB_CACHE.get(u) or None,
+                    "thumb": inline_thumb or THUMB_CACHE.get(u) or None,
                 }
             )
 
@@ -474,11 +542,11 @@ def cleanup_rooms():
         active_members = {
             pid: m
             for pid, m in room["members"].items()
-            if now - m["last_seen"] < 25
+            if now - m["last_seen"] < 45
         }
         room["members"] = active_members
         if not active_members:
-            if now - room["last_active"] > 30:
+            if now - room["last_active"] > 45:
                 stale.append(rid)
             continue
         ensure_host(room)
@@ -794,7 +862,7 @@ UI_TEMPLATE = """
             {% if videos %}
                 <nav class="videos" aria-label="Videos">
                     {% for v in videos[:4] %}
-                        <a class="video-card" href="/watch?url={{ v.url | urlencode }}" title="{{ v.name }}" data-thumb-url="{{ v.url }}">
+                        <a class="video-card" href="/watch?url={{ v.url | urlencode }}{% if v.thumb %}&thumb={{ v.thumb | urlencode }}{% endif %}" title="{{ v.name }}" data-thumb-url="{{ v.url }}">
                             {% if v.thumb %}
                                 <img class="home-thumb" src="{{ v.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<div class=&quot;home-fallback&quot;><svg><use href=&quot;#play&quot;/></svg></div>'">
                             {% else %}
@@ -876,7 +944,7 @@ UI_TEMPLATE = """
                         <h2>Links ({{ data.touch_links|length }})</h2>
                         <div class="touch-list" id="touchList">
                             {% for t in data.touch_links %}
-                                <a class="touch-link" href="/watch?url={{ t.href | urlencode }}" title="{{ t.href }}">
+                                <a class="touch-link" href="/watch?url={{ t.href | urlencode }}{% if data.thumbnail %}&thumb={{ data.thumbnail | urlencode }}{% endif %}" title="{{ t.href }}">
                                     <span class="touch-play"><svg><use href="#play"/></svg></span>
                                     <span class="touch-info">
                                         <span class="touch-label">{{ t.label }}</span>
@@ -892,7 +960,7 @@ UI_TEMPLATE = """
                         <h2>Servers ({{ data.verified_servers|length }})</h2>
                         <div class="actions">
                             {% for srv in data.verified_servers %}
-                                <a class="btn server{% if loop.first and data.stream_url %} active{% endif %}" data-url="{{ srv }}" href="/watch?url={{ srv | urlencode }}" title="{{ srv }}"><svg><use href="#play"/></svg><span>Server {{ loop.index }}</span></a>
+                                <a class="btn server{% if loop.first and data.stream_url %} active{% endif %}" data-url="{{ srv }}" href="/watch?url={{ srv | urlencode }}{% if data.thumbnail %}&thumb={{ data.thumbnail | urlencode }}{% endif %}" title="{{ srv }}"><svg><use href="#play"/></svg><span>Server {{ loop.index }}</span></a>
                             {% endfor %}
                         </div>
                     {% endif %}
@@ -901,7 +969,8 @@ UI_TEMPLATE = """
                         <h2>Page links</h2>
                         <div class="grid">
                             {% for link in data.other_links %}
-                                <a class="card" href="/watch?url={{ link.href | urlencode }}" title="{{ link.text }}" data-thumb-url="{{ link.href }}">
+                                {% set item_thumb = link.thumb or data.thumbnail %}
+                                <a class="card" href="/watch?url={{ link.href | urlencode }}{% if item_thumb %}&thumb={{ item_thumb | urlencode }}{% endif %}" title="{{ link.text }}" data-thumb-url="{{ link.href }}">
                                     <div class="card-media">
                                         {% if link.thumb %}
                                             <img src="{{ link.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<svg><use href=&quot;#play&quot;/></svg>'">
@@ -922,7 +991,7 @@ UI_TEMPLATE = """
                 <p class="muted" style="margin-bottom:12px">Searched {{ indexed }} URLs{% if failed %}. {{ failed }} sitemap files could not be loaded, check the terminal{% endif %}.</p>
                 <div class="grid">
                     {% for item in results %}
-                        <a class="card" href="/watch?url={{ item.url | urlencode }}" title="{{ item.title }}" data-thumb-url="{{ item.url }}">
+                        <a class="card" href="/watch?url={{ item.url | urlencode }}{% if item.thumb %}&thumb={{ item.thumb | urlencode }}{% endif %}" title="{{ item.title }}" data-thumb-url="{{ item.url }}">
                             <div class="card-media">
                                 {% if item.thumb %}
                                     <img src="{{ item.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<svg><use href=&quot;#play&quot;/></svg>'">
@@ -1030,11 +1099,34 @@ UI_TEMPLATE = """
             btn.focus({ preventScroll: true });
         }
 
+        async function recoverStreamFromPage(pageUrl, mediaEl) {
+            if (!pageUrl || !mediaEl || mediaEl.dataset.recovered === "1") return;
+            mediaEl.dataset.recovered = "1";
+            try {
+                const res = await fetch("/stream?url=" + encodeURIComponent(pageUrl));
+                const fresh = await res.json();
+                if (res.ok && fresh.stream_url) {
+                    roomState.lastStreamUrl = fresh.stream_url;
+                    if (PAGE_DATA) PAGE_DATA.stream_url = fresh.stream_url;
+                    attachSource(mediaEl, fresh.stream_url);
+                    mediaEl.play().catch(showTapToPlay);
+                }
+            } catch (e) {}
+        }
+
+        function bindMediaRecovery(media, pageUrl) {
+            if (!media || !pageUrl) return;
+            media.addEventListener("error", () => {
+                recoverStreamFromPage(pageUrl, media);
+            }, { once: true });
+        }
+
         (function initMedia() {
             const m = getMediaEl();
             if (m && PAGE_DATA && PAGE_DATA.stream_url) {
                 attachSource(m, PAGE_DATA.stream_url);
                 bindHostMediaEvents(m);
+                bindMediaRecovery(m, PAGE_DATA.page_url);
             }
         })();
 
@@ -1046,6 +1138,9 @@ UI_TEMPLATE = """
             media.autoplay = true;
             media.setAttribute("playsinline", "");
             media.setAttribute("referrerpolicy", "no-referrer");
+            if (!audio && (data.thumbnail || (PAGE_DATA && PAGE_DATA.thumbnail))) {
+                media.poster = data.thumbnail || PAGE_DATA.thumbnail;
+            }
             attachSource(media, data.stream_url);
             if (audio) {
                 const box = document.createElement("div");
@@ -1064,6 +1159,7 @@ UI_TEMPLATE = """
             player.hidden = false;
             media.play().catch(showTapToPlay);
             bindHostMediaEvents(media);
+            bindMediaRecovery(media, data.page_url || roomState.pageUrl || (PAGE_DATA && PAGE_DATA.page_url));
             const mediaActs = $("mediaActions");
             if (mediaActs && !roomState.id) mediaActs.hidden = false;
             const url = $("url");
@@ -1073,6 +1169,7 @@ UI_TEMPLATE = """
             if (PAGE_DATA) {
                 PAGE_DATA.stream_url = data.stream_url;
                 PAGE_DATA.media_kind = data.media_kind;
+                if (data.page_url) PAGE_DATA.page_url = data.page_url;
             }
         }
 
@@ -1115,9 +1212,11 @@ UI_TEMPLATE = """
                     const data = await response.json();
                     if (request !== latest) return;
                     if (!response.ok) throw new Error(data.error);
+                    data.page_url = button.dataset.url;
                     play(data);
                     servers.forEach((s) => s.classList.toggle("active", s === button));
                     if (roomState.id && roomState.isHost) {
+                        roomState.pageUrl = button.dataset.url;
                         pushHostControl(true);
                     }
                 } catch (e) {}
@@ -1231,7 +1330,7 @@ UI_TEMPLATE = """
                     const a = document.createElement("a");
                     a.className = "suggest-item";
                     a.setAttribute("role", "option");
-                    a.href = "/watch?url=" + encodeURIComponent(item.url);
+                    a.href = "/watch?url=" + encodeURIComponent(item.url) + (item.thumb ? "&thumb=" + encodeURIComponent(item.thumb) : "");
                     a.title = item.title;
                     const media = document.createElement("div");
                     media.className = "suggest-media";
@@ -1250,7 +1349,10 @@ UI_TEMPLATE = """
                         showFallback();
                         queueThumb(async () => {
                             const thumb = await fetchThumb(item.url);
-                            if (thumb && a.isConnected) showImage(thumb);
+                            if (thumb && a.isConnected) {
+                                a.href = "/watch?url=" + encodeURIComponent(item.url) + "&thumb=" + encodeURIComponent(thumb);
+                                showImage(thumb);
+                            }
                         });
                     }
                     const span = document.createElement("span");
@@ -1349,6 +1451,7 @@ UI_TEMPLATE = """
             isHost: false,
             lastMsgId: 0,
             syncTimer: null,
+            syncing: false,
             micOn: false,
             speakerOn: true,
             localStream: null,
@@ -1356,7 +1459,9 @@ UI_TEMPLATE = """
             outboxSignals: [],
             outboxMsgs: [],
             lastStreamUrl: PAGE_DATA ? PAGE_DATA.stream_url : null,
-            applyingRemote: false
+            pageUrl: PAGE_DATA ? PAGE_DATA.page_url : null,
+            applyingRemote: false,
+            lastSeekAt: 0
         };
 
         function closeAllOverlays() {
@@ -1418,6 +1523,15 @@ UI_TEMPLATE = """
                         </div>
                     </div>
                 `;
+                if (!r.thumbnail && r.page_url) {
+                    queueThumb(async () => {
+                        const t = await fetchThumb(r.page_url);
+                        const box = btn.querySelector(".room-thumb");
+                        if (t && box && btn.isConnected) {
+                            box.innerHTML = `<img src="${escapeHtml(t)}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<svg><use href=&quot;#play&quot;/></svg>'">`;
+                        }
+                    });
+                }
                 btn.addEventListener("click", () => {
                     if (!PAGE_DATA) {
                         window.location.href = "/watch?room=" + encodeURIComponent(r.id);
@@ -1444,6 +1558,14 @@ UI_TEMPLATE = """
 
         if ($("cancelCreate")) $("cancelCreate").addEventListener("click", closeAllOverlays);
 
+        function detectCurrentThumb() {
+            const m = getMediaEl();
+            const poster = m && m.poster && m.poster.startsWith("http") ? m.poster : null;
+            const pageImg = document.querySelector(".thumb");
+            const imgSrc = pageImg && pageImg.src && pageImg.src.startsWith("http") ? pageImg.src : null;
+            return (PAGE_DATA && PAGE_DATA.thumbnail) || poster || imgSrc || null;
+        }
+
         if ($("createForm")) {
             $("createForm").addEventListener("submit", async (e) => {
                 e.preventDefault();
@@ -1454,18 +1576,20 @@ UI_TEMPLATE = """
                 localStorage.setItem("sb_nick", nick);
 
                 const m = getMediaEl();
+                const actuallyPlaying = m ? (!m.paused && !m.ended && m.readyState >= 3) : true;
                 try {
                     const res = await fetch("/api/rooms", {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({
                             title: PAGE_DATA ? PAGE_DATA.title : "Watch Room",
+                            page_url: PAGE_DATA ? PAGE_DATA.page_url : null,
                             stream_url: PAGE_DATA ? PAGE_DATA.stream_url : null,
                             media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video",
-                            thumbnail: PAGE_DATA ? PAGE_DATA.thumbnail : null,
+                            thumbnail: detectCurrentThumb(),
                             host_name: nick,
                             password: password,
-                            playing: m ? !m.paused : true,
+                            playing: actuallyPlaying,
                             time: m ? m.currentTime : 0
                         })
                     });
@@ -1505,6 +1629,14 @@ UI_TEMPLATE = """
 
         async function joinRoom(id, name, password) {
             try {
+                if (roomState.id && roomState.id !== id) {
+                    await fetch("/api/rooms/" + encodeURIComponent(roomState.id) + "/leave", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ token: roomState.token })
+                    }).catch(() => {});
+                    cleanupPeers();
+                }
                 const res = await fetch("/api/rooms/" + encodeURIComponent(id) + "/join", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
@@ -1535,20 +1667,34 @@ UI_TEMPLATE = """
             });
         }
 
-        function restorePlayback(state) {
+        function restorePlayback(state, thumbnail) {
             if (!state.stream_url) {
                 roomState.hostReady = true;
                 return;
             }
             const start = performance.now();
             roomState.lastStreamUrl = state.stream_url;
-            play({ stream_url: state.stream_url, media_kind: state.media_kind });
+            roomState.pageUrl = state.page_url || roomState.pageUrl;
+            play({
+                stream_url: state.stream_url,
+                media_kind: state.media_kind,
+                page_url: state.page_url,
+                thumbnail: thumbnail
+            });
             const m = getMediaEl();
             m.addEventListener("loadedmetadata", () => {
+                roomState.applyingRemote = true;
                 const passed = state.playing ? state.age + (performance.now() - start) / 1000 : 0;
-                m.currentTime = state.time + passed;
+                const target = state.time + passed;
+                if (isFinite(target) && target > 0) {
+                    try {
+                        m.currentTime = target;
+                        roomState.lastSeekAt = performance.now();
+                    } catch (e) {}
+                }
                 if (!state.playing) m.pause();
                 roomState.hostReady = true;
+                setTimeout(() => { roomState.applyingRemote = false; }, 600);
             }, { once: true });
         }
 
@@ -1562,6 +1708,10 @@ UI_TEMPLATE = """
             roomState.id = room.id;
             roomState.isHost = isHost;
             roomState.lastMsgId = 0;
+            roomState.lastSeekAt = 0;
+            if (room.state && room.state.page_url) {
+                roomState.pageUrl = room.state.page_url;
+            }
 
             const urlObj = new URL(window.location.href);
             urlObj.searchParams.set("room", room.id);
@@ -1575,6 +1725,8 @@ UI_TEMPLATE = """
             if (mediaActs) mediaActs.hidden = true;
             const chatSec = $("roomChatSection");
             if (chatSec) chatSec.hidden = false;
+            const titleEl = $("mediaTitle");
+            if (titleEl && room.title) titleEl.textContent = room.title;
 
             const pill = $("syncPill");
             if (pill) {
@@ -1582,7 +1734,7 @@ UI_TEMPLATE = """
                 pill.textContent = isHost ? "Hosting" : "Synced";
             }
 
-            if (!created) restorePlayback(room.state);
+            if (!created) restorePlayback(room.state, room.thumbnail);
 
             updateMembersUI(room.members || {});
             renderMessages(room.messages || []);
@@ -1590,6 +1742,26 @@ UI_TEMPLATE = """
             if (roomState.syncTimer) clearInterval(roomState.syncTimer);
             roomState.syncTimer = setInterval(syncRoomTick, 1500);
             syncRoomTick();
+        }
+
+        function cleanupPeers() {
+            Object.values(roomState.peers).forEach((pc) => {
+                try { pc.close(); } catch (e) {}
+            });
+            roomState.peers = {};
+            roomState.outboxSignals = [];
+            $("remoteAudios").replaceChildren();
+        }
+
+        function releaseLocalMic() {
+            if (roomState.localStream) {
+                roomState.localStream.getTracks().forEach((t) => {
+                    try { t.stop(); } catch (e) {}
+                });
+                roomState.localStream = null;
+            }
+            Object.values(roomState.peers).forEach(stopMic);
+            roomState.micOn = false;
         }
 
         function exitRoomLocal(alertMsg) {
@@ -1600,15 +1772,8 @@ UI_TEMPLATE = """
             }
             roomState.id = null;
             roomState.isHost = false;
-            Object.values(roomState.peers).forEach((pc) => pc.close());
-            roomState.peers = {};
-            $("remoteAudios").replaceChildren();
-
-            if (roomState.localStream) {
-                roomState.localStream.getTracks().forEach((t) => t.stop());
-                roomState.localStream = null;
-            }
-            roomState.micOn = false;
+            releaseLocalMic();
+            cleanupPeers();
             updateAvButtons();
 
             const urlObj = new URL(window.location.href);
@@ -1635,26 +1800,26 @@ UI_TEMPLATE = """
             if (!media) return;
             ["play", "pause", "seeked"].forEach((evt) => {
                 media.addEventListener(evt, () => {
+                    if (evt === "seeked" && !roomState.isHost) {
+                        roomState.applyingRemote = false;
+                    }
                     if (roomState.id && roomState.isHost && !roomState.applyingRemote) {
                         pushHostControl(true);
                     }
                 });
             });
-            media.addEventListener("seeking", () => {
-                if (roomState.id && !roomState.isHost && !roomState.applyingRemote) {
-                    syncRoomTick();
-                }
-            });
         }
 
         function currentHostState() {
             const m = getMediaEl();
+            const actuallyPlaying = m ? (!m.paused && !m.ended && m.readyState >= 3) : true;
             return {
-                playing: m ? !m.paused : true,
+                playing: actuallyPlaying,
                 time: m ? m.currentTime : 0,
-                stream_url: PAGE_DATA ? PAGE_DATA.stream_url : null,
+                stream_url: PAGE_DATA ? PAGE_DATA.stream_url : roomState.lastStreamUrl,
+                page_url: PAGE_DATA ? PAGE_DATA.page_url : roomState.pageUrl,
                 media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video",
-                thumbnail: PAGE_DATA ? PAGE_DATA.thumbnail : null
+                thumbnail: detectCurrentThumb()
             };
         }
 
@@ -1673,7 +1838,8 @@ UI_TEMPLATE = """
         }
 
         async function syncRoomTick() {
-            if (!roomState.id) return;
+            if (!roomState.id || roomState.syncing) return;
+            roomState.syncing = true;
             const msgsToSend = roomState.outboxMsgs.splice(0);
             const sigsToSend = roomState.outboxSignals.splice(0);
 
@@ -1719,30 +1885,54 @@ UI_TEMPLATE = """
             } catch (e) {
                 roomState.outboxMsgs.unshift(...msgsToSend);
                 roomState.outboxSignals.unshift(...sigsToSend);
+            } finally {
+                roomState.syncing = false;
             }
         }
 
         function applyRemotePlayback(state) {
+            if (state.page_url) roomState.pageUrl = state.page_url;
             if (state.stream_url && state.stream_url !== roomState.lastStreamUrl) {
                 roomState.lastStreamUrl = state.stream_url;
-                play({ stream_url: state.stream_url, media_kind: state.media_kind || "video" });
+                play({
+                    stream_url: state.stream_url,
+                    media_kind: state.media_kind || "video",
+                    page_url: state.page_url
+                });
+                return;
             }
             const m = getMediaEl();
-            if (!m) return;
+            if (!m || m.readyState < 2) return;
 
             roomState.applyingRemote = true;
             const elapsed = state.playing ? Math.max(0, state.age || 0) : 0;
             const targetTime = (state.time || 0) + elapsed;
+            const curTime = m.currentTime || 0;
+            const diff = targetTime - curTime;
+            const absDiff = Math.abs(diff);
+            const now = performance.now();
 
-            if (m.readyState >= 2 && Math.abs((m.currentTime || 0) - targetTime) > 1.4 && isFinite(targetTime)) {
-                try { m.currentTime = targetTime; } catch (e) {}
+            if (!m.seeking && isFinite(targetTime)) {
+                if (absDiff > 3.5 && (now - roomState.lastSeekAt > 4000 || !state.playing)) {
+                    try {
+                        m.currentTime = targetTime;
+                        roomState.lastSeekAt = now;
+                        m.playbackRate = 1.0;
+                    } catch (e) {}
+                } else if (state.playing && absDiff > 0.7 && absDiff <= 3.5) {
+                    m.playbackRate = diff > 0 ? 1.06 : 0.94;
+                } else if (m.playbackRate !== 1.0) {
+                    m.playbackRate = 1.0;
+                }
             }
-            if (state.playing && m.paused && m.readyState >= 2) {
+
+            if (state.playing && m.paused) {
                 m.play().catch(showTapToPlay);
             } else if (!state.playing && !m.paused) {
+                m.playbackRate = 1.0;
                 m.pause();
             }
-            setTimeout(() => { roomState.applyingRemote = false; }, 250);
+            setTimeout(() => { roomState.applyingRemote = false; }, 500);
         }
 
         async function kickMember(targetPid) {
@@ -1797,7 +1987,7 @@ UI_TEMPLATE = """
 
             Object.keys(roomState.peers).forEach((pid) => {
                 if (!members[pid]) {
-                    roomState.peers[pid].close();
+                    try { roomState.peers[pid].close(); } catch (e) {}
                     delete roomState.peers[pid];
                     const a = $("audio_" + pid);
                     if (a) a.remove();
@@ -1842,12 +2032,14 @@ UI_TEMPLATE = """
         function updateAvButtons() {
             if (!micBtn || !speakerBtn) return;
             micBtn.className = "av-btn " + (roomState.micOn ? "on" : "off");
+            micBtn.title = roomState.micOn ? "Mic On" : "Mic Off";
             micBtn.innerHTML = `<svg><use href="#${roomState.micOn ? "mic" : "mic-off"}"/></svg>`;
             speakerBtn.className = "av-btn " + (roomState.speakerOn ? "on" : "off");
+            speakerBtn.title = roomState.speakerOn ? "Speaker On" : "Speaker Off";
             speakerBtn.innerHTML = `<svg><use href="#${roomState.speakerOn ? "speaker" : "speaker-off"}"/></svg>`;
             document.querySelectorAll("#remoteAudios audio").forEach((a) => {
                 a.muted = !roomState.speakerOn;
-                a.play().catch(() => {});
+                if (roomState.speakerOn) a.play().catch(() => {});
             });
         }
 
@@ -1855,21 +2047,23 @@ UI_TEMPLATE = """
             micBtn.addEventListener("click", async () => {
                 if (!roomState.micOn) {
                     try {
-                        if (!roomState.localStream) {
-                            roomState.localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-                            Object.values(roomState.peers).forEach(sendMic);
-                        }
-                        roomState.localStream.getAudioTracks().forEach((t) => (t.enabled = true));
+                        releaseLocalMic();
+                        roomState.localStream = await navigator.mediaDevices.getUserMedia({
+                            audio: {
+                                echoCancellation: true,
+                                noiseSuppression: true,
+                                autoGainControl: false
+                            }
+                        });
+                        Object.values(roomState.peers).forEach(sendMic);
                         roomState.micOn = true;
                     } catch (e) {
+                        releaseLocalMic();
                         alert("Microphone permission denied or unavailable.");
                         return;
                     }
                 } else {
-                    if (roomState.localStream) {
-                        roomState.localStream.getAudioTracks().forEach((t) => (t.enabled = false));
-                    }
-                    roomState.micOn = false;
+                    releaseLocalMic();
                 }
                 updateAvButtons();
                 syncRoomTick();
@@ -1885,7 +2079,19 @@ UI_TEMPLATE = """
 
         function sendMic(pc) {
             const track = roomState.localStream && roomState.localStream.getAudioTracks()[0];
-            if (pc.audioSender && track) pc.audioSender.replaceTrack(track).catch(() => {});
+            if (pc && pc.audioSender && track) {
+                pc.audioSender.replaceTrack(track).catch(() => {});
+            }
+        }
+
+        function stopMic(pc) {
+            if (pc && pc.audioSender) {
+                pc.audioSender.replaceTrack(null).catch(() => {});
+            }
+        }
+
+        function serializeDesc(desc) {
+            return desc ? { type: desc.type, sdp: desc.sdp } : null;
         }
 
         function createPeerConnection(remoteId, initiator) {
@@ -1895,7 +2101,10 @@ UI_TEMPLATE = """
             pc.queued = [];
 
             pc.onicecandidate = (e) => {
-                if (e.candidate) roomState.outboxSignals.push({ to: remoteId, type: "ice", candidate: e.candidate });
+                if (e.candidate) {
+                    const cand = e.candidate.toJSON ? e.candidate.toJSON() : e.candidate;
+                    roomState.outboxSignals.push({ to: remoteId, type: "ice", candidate: cand });
+                }
             };
 
             pc.ontrack = (e) => {
@@ -1906,9 +2115,9 @@ UI_TEMPLATE = """
                     audio.autoplay = true;
                     $("remoteAudios").appendChild(audio);
                 }
-                audio.srcObject = new MediaStream([e.track]);
+                audio.srcObject = (e.streams && e.streams[0]) || new MediaStream([e.track]);
                 audio.muted = !roomState.speakerOn;
-                audio.play().catch(showTapToPlay);
+                if (roomState.speakerOn) audio.play().catch(showTapToPlay);
             };
 
             if (initiator) {
@@ -1916,7 +2125,7 @@ UI_TEMPLATE = """
                 sendMic(pc);
                 pc.createOffer()
                     .then((offer) => pc.setLocalDescription(offer))
-                    .then(() => roomState.outboxSignals.push({ to: remoteId, type: "offer", sdp: pc.localDescription }))
+                    .then(() => roomState.outboxSignals.push({ to: remoteId, type: "offer", sdp: serializeDesc(pc.localDescription) }))
                     .catch(() => {});
             }
             return pc;
@@ -1931,14 +2140,19 @@ UI_TEMPLATE = """
                         else pc.queued.push(sig.candidate);
                         continue;
                     }
+                    if (sig.type === "offer" && pc.signalingState !== "stable") {
+                        continue;
+                    }
                     await pc.setRemoteDescription(sig.sdp);
                     if (sig.type === "offer") {
                         const transceiver = pc.getTransceivers()[0];
-                        transceiver.direction = "sendrecv";
-                        pc.audioSender = transceiver.sender;
-                        sendMic(pc);
+                        if (transceiver) {
+                            transceiver.direction = "sendrecv";
+                            pc.audioSender = transceiver.sender;
+                            sendMic(pc);
+                        }
                         await pc.setLocalDescription(await pc.createAnswer());
-                        roomState.outboxSignals.push({ to: sig.from, type: "answer", sdp: pc.localDescription });
+                        roomState.outboxSignals.push({ to: sig.from, type: "answer", sdp: serializeDesc(pc.localDescription) });
                     }
                     for (const candidate of pc.queued.splice(0)) await pc.addIceCandidate(candidate);
                 } catch (e) {}
@@ -1986,6 +2200,7 @@ UI_TEMPLATE = """
         }
 
         window.addEventListener("pagehide", () => {
+            releaseLocalMic();
             if (roomState.id) {
                 navigator.sendBeacon(
                     "/api/rooms/" + encodeURIComponent(roomState.id) + "/leave",
@@ -2089,11 +2304,11 @@ def thumb():
     url = request.args.get("url", "").strip()
     if not is_web_url(url):
         return jsonify(thumb=None), 400
-    if url not in THUMB_CACHE:
+    if not THUMB_CACHE.get(url):
         try:
             fetch_page_meta(url)
         except Exception:
-            THUMB_CACHE[url] = ""
+            THUMB_CACHE.setdefault(url, "")
     return jsonify(thumb=THUMB_CACHE.get(url) or None)
 
 
@@ -2127,8 +2342,8 @@ def watch(direct_url=None):
                 "has_password": bool(room["password"]),
             }
             data = {
-                "page_url": "",
-                "media_kind": "video",
+                "page_url": room["state"].get("page_url") or "",
+                "media_kind": room["state"].get("media_kind") or "video",
                 "stream_url": None,
                 "title": room["title"],
                 "thumbnail": room.get("thumbnail"),
@@ -2139,11 +2354,12 @@ def watch(direct_url=None):
         return render_page(data=data, room_info=room_info)
 
     target_url = direct_url or request.args.get("url", "").strip()
+    hint_thumb = request.args.get("thumb", "").strip()
     if not target_url.startswith(("http://", "https://")):
         return render_page(error="Enter a valid http or https URL."), 400
 
     try:
-        return render_page(data=resolve_page_or_media(target_url))
+        return render_page(data=resolve_page_or_media(target_url, hint_thumb=hint_thumb))
     except Exception as e:
         return render_page(error=f"Could not load this page: {e}")
 
@@ -2162,11 +2378,13 @@ def number(value):
 
 def make_state(data, old, now):
     url = data.get("stream_url")
+    page_url = data.get("page_url")
     return {
         "playing": bool(data.get("playing", True)),
         "time": number(data.get("time")),
         "updated_at": now,
         "stream_url": url if is_web_url(url) else old.get("stream_url"),
+        "page_url": page_url if is_web_url(page_url) else old.get("page_url"),
         "media_kind": "audio" if data.get("media_kind") == "audio" else "video",
     }
 
@@ -2220,17 +2438,21 @@ def entry(room, token):
 def api_list_rooms():
     with ROOMS_LOCK:
         cleanup_rooms()
-        items = [
-            {
-                "id": r["id"],
-                "title": r["title"],
-                "host_name": r["host_name"],
-                "thumbnail": r.get("thumbnail"),
-                "count": len(r["members"]),
-                "has_password": bool(r["password"]),
-            }
-            for r in ROOMS.values()
-        ]
+        items = []
+        for r in ROOMS.values():
+            page_url = r["state"].get("page_url") or ""
+            thumb = r.get("thumbnail") or THUMB_CACHE.get(page_url) or None
+            items.append(
+                {
+                    "id": r["id"],
+                    "title": r["title"],
+                    "host_name": r["host_name"],
+                    "thumbnail": thumb,
+                    "page_url": page_url,
+                    "count": len(r["members"]),
+                    "has_password": bool(r["password"]),
+                }
+            )
     return jsonify(rooms=items)
 
 
@@ -2239,12 +2461,18 @@ def api_create_room():
     body = request.get_json(silent=True) or {}
     name = text_of(body.get("host_name"), 24, "Host")
     raw_thumb = body.get("thumbnail")
+    page_url = body.get("page_url")
+    resolved_thumb = (
+        raw_thumb
+        if is_web_url(raw_thumb)
+        else (THUMB_CACHE.get(page_url) if is_web_url(page_url) else None)
+    )
     token = uuid.uuid4().hex
     now = time.time()
     room = {
         "id": uuid.uuid4().hex[:12],
         "title": text_of(body.get("title"), 120, "Watch Room"),
-        "thumbnail": raw_thumb if is_web_url(raw_thumb) else None,
+        "thumbnail": resolved_thumb or None,
         "password": str(body.get("password") or "").strip()[:32],
         "host_name": name,
         "created_at": now,
@@ -2331,11 +2559,11 @@ def api_sync_room(room_id):
             if message:
                 add_message(room, peer_id=pid, name=user["name"], text=message)
 
-        for sig in list(body.get("signals") or [])[:40]:
+        for sig in list(body.get("signals") or [])[:120]:
             if isinstance(sig, dict) and sig.get("to") in room["members"]:
                 queue = room["signals"].setdefault(sig["to"], [])
                 queue.append(dict(sig, **{"from": pid}))
-                del queue[:-60]
+                del queue[:-150]
 
         last = int(number(body.get("last_msg_id")))
         return jsonify(
