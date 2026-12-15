@@ -611,6 +611,7 @@ UI_TEMPLATE = """
         .video-card .home-fallback { width: 100%; aspect-ratio: 16 / 9; border-radius: 8px; background: #e0e0e0; display: grid; place-items: center; }
         .video-card span { min-width: 0; max-width: 100%; font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
         .btn.active { background: #0f0f0f; color: #fff; }
+        .btn.loading { opacity: 0.6; pointer-events: none; }
         [hidden] { display: none !important; }
 
         header { position: sticky; top: 0; z-index: 10; background: #fff; border-bottom: 1px solid #e5e5e5; padding: 8px 12px; display: flex; align-items: center; gap: 10px; }
@@ -634,10 +635,6 @@ UI_TEMPLATE = """
         .tap-btn:hover { transform: scale(1.06); }
         .tap-btn:focus-visible { outline: 3px solid #fff; outline-offset: 4px; }
         .tap-btn svg { width: 34px; height: 34px; fill: #0f0f0f; stroke: #0f0f0f; margin-left: 4px; }
-
-        .host-switch-bar { display: flex; gap: 8px; margin: 12px 0; }
-        .host-switch-bar input { flex: 1; min-width: 0; height: 40px; padding: 0 14px; border: 1px solid #ccc; border-radius: 20px; font: inherit; font-size: 14px; outline: none; }
-        .host-switch-bar input:focus { border-color: #065fd4; }
 
         .touch-list { display: flex; flex-direction: column; gap: 10px; }
         .touch-link { display: flex; align-items: center; gap: 14px; min-width: 0; padding: 12px 14px; border-radius: 14px; background: #0f0f0f; color: #fff; transition: background 0.15s ease, transform 0.15s ease; -webkit-tap-highlight-color: transparent; outline: none; }
@@ -709,7 +706,7 @@ UI_TEMPLATE = """
         .kick-btn:hover { background: #fad2cf; }
         .kick-btn svg { width: 16px; height: 16px; }
 
-        .chat-wrap { margin-top: 16px; border: 1px solid #e5e5e5; border-radius: 14px; display: flex; flex-direction: column; height: 320px; background: #fff; overflow: hidden; }
+        .chat-wrap { margin-top: 14px; border: 1px solid #e5e5e5; border-radius: 14px; display: flex; flex-direction: column; height: 320px; background: #fff; overflow: hidden; }
         .chat-messages { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
         .msg { font-size: 14px; line-height: 1.4; background: #f2f2f2; padding: 8px 12px; border-radius: 12px; align-self: flex-start; max-width: 85%; overflow-wrap: anywhere; }
         .msg.me { background: #0f0f0f; color: #fff; align-self: flex-end; }
@@ -922,17 +919,21 @@ UI_TEMPLATE = """
                 {% else %}
                     <div class="player" id="player" hidden></div>
                     <h1 id="mediaTitle">{{ data.title }}</h1>
-                    {% if data.thumbnail %}<img src="{{ data.thumbnail }}" class="thumb" alt="" referrerpolicy="no-referrer">{% endif %}
+                    {% if data.thumbnail %}<img id="mediaThumb" src="{{ data.thumbnail }}" class="thumb" alt="" referrerpolicy="no-referrer">{% endif %}
                     <div class="actions" id="mediaActions" hidden>
                         {{ copybutton() }}
                         <button type="button" class="btn primary" id="openCreateRoom"><svg><use href="#users"/></svg><span>Create Room</span></button>
                     </div>
                 {% endif %}
 
-                <form class="host-switch-bar" id="hostSwitchForm" hidden>
-                    <input type="url" id="hostSwitchInput" placeholder="Paste new video or page URL to play in room..." required>
-                    <button type="submit" class="btn primary">Load</button>
-                </form>
+                <div id="serverOptions" {% if not data.verified_servers %}hidden{% endif %}>
+                    <h2 id="serverHeading">Servers ({{ data.verified_servers|length if data.verified_servers else 0 }})</h2>
+                    <div class="actions" id="serverList">
+                        {% for srv in data.verified_servers %}
+                            <a class="btn server{% if loop.first and data.stream_url %} active{% endif %}" data-url="{{ srv }}" data-idx="{{ loop.index0 }}" href="/watch?url={{ srv | urlencode }}" title="{{ srv }}"><svg><use href="#play"/></svg><span>Server {{ loop.index }}</span></a>
+                        {% endfor %}
+                    </div>
+                </div>
 
                 <section class="chat-wrap" id="roomChatSection" hidden>
                     <div class="chat-messages" id="chatMessages"></div>
@@ -945,17 +946,6 @@ UI_TEMPLATE = """
                         </div>
                     </form>
                 </section>
-
-                <div id="serverOptions">
-                    {% if data.verified_servers %}
-                        <h2>Servers ({{ data.verified_servers|length }})</h2>
-                        <div class="actions">
-                            {% for srv in data.verified_servers %}
-                                <a class="btn server{% if loop.first and data.stream_url %} active{% endif %}" data-url="{{ srv }}" href="/watch?url={{ srv | urlencode }}" title="{{ srv }}"><svg><use href="#play"/></svg><span>Server {{ loop.index }}</span></a>
-                            {% endfor %}
-                        </div>
-                    {% endif %}
-                </div>
 
                 <div id="normalOptions">
                     {% if data.touch_links %}
@@ -1030,9 +1020,9 @@ UI_TEMPLATE = """
 
         const $ = (id) => document.getElementById(id);
         const player = $("player");
-        const servers = document.querySelectorAll(".server");
         let latest = 0;
         let hlsInstance = null;
+        let loadWatchdog = null;
         let thumbActive = 0;
         const thumbQueue = [];
 
@@ -1065,16 +1055,31 @@ UI_TEMPLATE = """
             }[c]));
         }
 
-        function attachSource(media, src) {
+        function clearLoadWatchdog() {
+            if (loadWatchdog) {
+                clearTimeout(loadWatchdog);
+                loadWatchdog = null;
+            }
+        }
+
+        function attachSource(media, src, onFatal) {
             if (!src || !(src.startsWith("http://") || src.startsWith("https://"))) return;
             if (hlsInstance) {
                 hlsInstance.destroy();
                 hlsInstance = null;
             }
             if (src.includes(".m3u8") && !media.canPlayType("application/vnd.apple.mpegurl") && window.Hls && Hls.isSupported()) {
-                hlsInstance = new Hls();
-                hlsInstance.loadSource(src);
-                hlsInstance.attachMedia(media);
+                const h = new Hls();
+                hlsInstance = h;
+                h.on(Hls.Events.ERROR, (ev, data) => {
+                    if (data && data.fatal && onFatal) {
+                        h.destroy();
+                        if (hlsInstance === h) hlsInstance = null;
+                        onFatal();
+                    }
+                });
+                h.loadSource(src);
+                h.attachMedia(media);
             } else {
                 media.src = src;
             }
@@ -1110,70 +1115,231 @@ UI_TEMPLATE = """
             btn.focus({ preventScroll: true });
         }
 
-        async function recoverStream(streamUrl, pageUrl, verifiedServers, mediaEl) {
-            if (!mediaEl) return;
-            const stage = Number(mediaEl.dataset.recoverStage || "0");
-            const fallbackList = Array.isArray(verifiedServers) ? verifiedServers : [];
-            const resumeTime = mediaEl.currentTime || 0;
+        function renderServerButtons(list, activeIdx) {
+            const box = $("serverOptions");
+            const listEl = $("serverList");
+            const headEl = $("serverHeading");
+            if (!box || !listEl || !headEl) return;
+            const serversArr = Array.isArray(list) ? list : [];
+            if (!serversArr.length) {
+                box.hidden = true;
+                return;
+            }
+            headEl.textContent = "Servers (" + serversArr.length + ")";
+            listEl.replaceChildren();
+            serversArr.forEach((srv, idx) => {
+                const a = document.createElement("a");
+                a.className = "btn server" + (idx === activeIdx ? " active" : "");
+                a.dataset.url = srv;
+                a.dataset.idx = String(idx);
+                a.href = "/watch?url=" + encodeURIComponent(srv);
+                a.title = srv;
+                a.innerHTML = '<svg><use href="#play"/></svg><span>Server ' + (idx + 1) + "</span>";
+                a.addEventListener("click", async (event) => {
+                    event.preventDefault();
+                    await selectLocalMirror(idx, true);
+                });
+                listEl.appendChild(a);
+            });
+            box.hidden = false;
+        }
 
-            if (stage === 0 && pageUrl) {
-                mediaEl.dataset.recoverStage = "1";
-                try {
-                    const res = await fetch("/stream?url=" + encodeURIComponent(pageUrl));
-                    const fresh = await res.json();
-                    if (res.ok && fresh.stream_url && fresh.stream_url !== streamUrl) {
-                        roomState.lastStreamUrl = fresh.stream_url;
-                        if (PAGE_DATA) PAGE_DATA.stream_url = fresh.stream_url;
-                        attachSource(mediaEl, fresh.stream_url);
-                        mediaEl.addEventListener("loadedmetadata", () => {
-                            if (resumeTime > 0 && isFinite(resumeTime)) {
-                                try { mediaEl.currentTime = resumeTime; } catch (e) {}
-                            }
-                        }, { once: true });
-                        mediaEl.play().catch(showTapToPlay);
-                        return;
-                    }
-                } catch (e) {}
+        function setServerLoading(idx, loading) {
+            document.querySelectorAll("#serverList .server").forEach((el) => {
+                if (idx === null || Number(el.dataset.idx) === idx) {
+                    el.classList.toggle("loading", loading);
+                }
+            });
+        }
+
+        function setActiveServerHighlight(idx) {
+            document.querySelectorAll("#serverList .server").forEach((el) => {
+                el.classList.toggle("active", Number(el.dataset.idx) === idx);
+            });
+        }
+
+        function computeSyncTarget() {
+            if (roomState.id && !roomState.isHost && roomState.pendingRemoteState) {
+                const st = roomState.pendingRemoteState;
+                const since = roomState.stateFetchedAt ? (performance.now() - roomState.stateFetchedAt) / 1000 : 0;
+                const elapsed = st.playing ? Math.max(0, (st.age || 0) + since) : 0;
+                return {
+                    time: (st.time || 0) + elapsed,
+                    playing: !!st.playing
+                };
+            }
+            if (roomState.localResume) {
+                const res = roomState.localResume;
+                const elapsed = res.playing ? Math.max(0, (performance.now() - res.at) / 1000) : 0;
+                return {
+                    time: (res.time || 0) + elapsed,
+                    playing: !!res.playing
+                };
+            }
+            return null;
+        }
+
+        function applySyncAfterLoad(media) {
+            if (!media) return;
+            let applied = false;
+            const doSync = () => {
+                if (applied) return;
+                const targetInfo = computeSyncTarget();
+                if (!targetInfo) {
+                    roomState.hostReady = true;
+                    return;
+                }
+                applied = true;
+                roomState.applyingRemote = true;
+                if (isFinite(targetInfo.time) && targetInfo.time > 0) {
+                    try {
+                        media.currentTime = targetInfo.time;
+                        roomState.lastSeekAt = performance.now();
+                    } catch (e) {}
+                }
+                if (targetInfo.playing) {
+                    media.play().catch(showTapToPlay);
+                } else {
+                    media.pause();
+                }
+                roomState.localResume = null;
+                roomState.hostReady = true;
+                if (roomState.id && roomState.isHost) {
+                    pushHostControl(true);
+                }
+                setTimeout(() => { roomState.applyingRemote = false; }, 600);
+            };
+            if (media.readyState >= 1) {
+                doSync();
+            } else {
+                media.addEventListener("loadedmetadata", doSync, { once: true });
+                media.addEventListener("canplay", doSync, { once: true });
+            }
+        }
+
+        async function selectLocalMirror(idx, isManual) {
+            const list = roomState.verifiedServers || (PAGE_DATA && PAGE_DATA.verified_servers) || [];
+            if (idx < 0 || idx >= list.length) return false;
+            const srvUrl = list[idx];
+            if (!srvUrl) return false;
+
+            if (isManual) {
+                roomState.manualMirrorSelected = true;
+                roomState.triedServers = new Set([idx]);
+            } else {
+                roomState.triedServers.add(idx);
+            }
+            roomState.currentServerIdx = idx;
+            setActiveServerHighlight(idx);
+            setServerLoading(null, true);
+
+            const prevMedia = getMediaEl();
+            if (prevMedia && prevMedia.readyState >= 1) {
+                roomState.localResume = {
+                    time: prevMedia.currentTime || 0,
+                    playing: !prevMedia.paused && !prevMedia.ended,
+                    at: performance.now()
+                };
             }
 
-            const srvIdx = stage === 0 ? 0 : stage - 1;
-            if (srvIdx < fallbackList.length) {
-                mediaEl.dataset.recoverStage = String(srvIdx + 2);
-                const directVerified = fallbackList[srvIdx];
-                if (directVerified && directVerified !== mediaEl.src) {
-                    attachSource(mediaEl, directVerified);
-                    mediaEl.addEventListener("loadedmetadata", () => {
-                        if (resumeTime > 0 && isFinite(resumeTime)) {
-                            try { mediaEl.currentTime = resumeTime; } catch (e) {}
-                        }
-                    }, { once: true });
-                    mediaEl.play().catch(showTapToPlay);
+            const request = ++latest;
+            try {
+                const res = await fetch("/stream?url=" + encodeURIComponent(srvUrl));
+                const data = await res.json();
+                if (request !== latest) return false;
+                if (res.ok && data.stream_url) {
+                    roomState.lastStreamUrl = data.stream_url;
+                    play({
+                        stream_url: data.stream_url,
+                        media_kind: data.media_kind || "video",
+                        page_url: srvUrl,
+                        verified_servers: list,
+                        server_idx: idx,
+                        is_mirror_switch: true
+                    });
+                    if (roomState.id && roomState.isHost) {
+                        pushHostControl(true);
+                    }
+                    return true;
+                }
+            } catch (e) {} finally {
+                setServerLoading(null, false);
+            }
+
+            roomState.lastStreamUrl = srvUrl;
+            play({
+                stream_url: srvUrl,
+                media_kind: (PAGE_DATA && PAGE_DATA.media_kind) || "video",
+                page_url: srvUrl,
+                verified_servers: list,
+                server_idx: idx,
+                is_mirror_switch: true
+            });
+            return true;
+        }
+
+        async function autoSwitchNextServer(failedMedia) {
+            if (failedMedia && failedMedia.dataset.autoSwitched === "1") return;
+            if (failedMedia) failedMedia.dataset.autoSwitched = "1";
+            clearLoadWatchdog();
+
+            const list = roomState.verifiedServers || (PAGE_DATA && PAGE_DATA.verified_servers) || [];
+            if (!list.length) return;
+
+            for (let i = 0; i < list.length; i++) {
+                if (!roomState.triedServers.has(i)) {
+                    await selectLocalMirror(i, false);
+                    return;
                 }
             }
         }
 
-        function bindMediaRecovery(media, streamUrl, pageUrl, verifiedServers) {
+        function startLoadWatchdog(media) {
+            clearLoadWatchdog();
+            if (!media) return;
+            loadWatchdog = setTimeout(() => {
+                if (getMediaEl() !== media) return;
+                if (media.readyState >= 2) return;
+                if (roomState.id && !roomState.isHost && roomState.pendingRemoteState && !roomState.pendingRemoteState.playing) {
+                    return;
+                }
+                autoSwitchNextServer(media);
+            }, 9000);
+        }
+
+        function bindMediaEvents(media) {
             if (!media) return;
             media.addEventListener("error", () => {
-                recoverStream(streamUrl, pageUrl, verifiedServers, media);
+                autoSwitchNextServer(media);
+            });
+            media.addEventListener("loadeddata", () => {
+                clearLoadWatchdog();
+                roomState.streamHealthy = true;
             });
             media.addEventListener("playing", () => {
+                clearLoadWatchdog();
+                roomState.streamHealthy = true;
                 const tap = $("tapPlay");
                 if (tap) tap.remove();
             });
+            ["play", "pause", "seeked"].forEach((evt) => {
+                media.addEventListener(evt, () => {
+                    if (evt === "seeked" && !roomState.isHost) {
+                        roomState.applyingRemote = false;
+                    }
+                    if (roomState.id && roomState.isHost && !roomState.applyingRemote) {
+                        pushHostControl(true);
+                    }
+                });
+            });
         }
 
-        (function initMedia() {
-            const m = getMediaEl();
-            if (m && PAGE_DATA && PAGE_DATA.stream_url) {
-                attachSource(m, PAGE_DATA.stream_url);
-                bindHostMediaEvents(m);
-                bindMediaRecovery(m, PAGE_DATA.stream_url, PAGE_DATA.page_url, PAGE_DATA.verified_servers);
-                m.play().catch(showTapToPlay);
-            }
-        })();
-
         function play(data) {
+            clearLoadWatchdog();
+            const thumbEl = $("mediaThumb");
+            if (thumbEl) thumbEl.hidden = true;
+            roomState.streamHealthy = false;
+
             const audio = data.media_kind === "audio";
             const media = document.createElement(audio ? "audio" : "video");
             media.id = "mediaEl";
@@ -1181,7 +1347,9 @@ UI_TEMPLATE = """
             media.autoplay = true;
             media.setAttribute("playsinline", "");
             media.setAttribute("referrerpolicy", "no-referrer");
-            attachSource(media, data.stream_url);
+
+            attachSource(media, data.stream_url, () => autoSwitchNextServer(media));
+
             if (audio) {
                 const box = document.createElement("div");
                 box.className = "audio";
@@ -1190,6 +1358,7 @@ UI_TEMPLATE = """
             } else {
                 player.replaceChildren(media);
             }
+
             const pill = document.createElement("span");
             pill.className = "sync-pill";
             pill.id = "syncPill";
@@ -1197,10 +1366,18 @@ UI_TEMPLATE = """
             pill.textContent = roomState.isHost ? "Hosting" : "Synced";
             player.appendChild(pill);
             player.hidden = false;
-            media.play().catch(showTapToPlay);
-            bindHostMediaEvents(media);
+
+            bindMediaEvents(media);
+            applySyncAfterLoad(media);
+            startLoadWatchdog(media);
+
             const vServers = data.verified_servers || roomState.verifiedServers || (PAGE_DATA && PAGE_DATA.verified_servers) || [];
-            bindMediaRecovery(media, data.stream_url, data.page_url || roomState.pageUrl || (PAGE_DATA && PAGE_DATA.page_url), vServers);
+            if (vServers.length) {
+                roomState.verifiedServers = vServers;
+                const activeIdx = typeof data.server_idx === "number" ? data.server_idx : roomState.currentServerIdx;
+                renderServerButtons(vServers, activeIdx);
+            }
+
             const mediaActs = $("mediaActions");
             if (mediaActs && !roomState.id) mediaActs.hidden = false;
             const url = $("url");
@@ -1211,11 +1388,11 @@ UI_TEMPLATE = """
                 PAGE_DATA.stream_url = data.stream_url;
                 PAGE_DATA.media_kind = data.media_kind;
                 if (data.page_url) PAGE_DATA.page_url = data.page_url;
-                if (data.verified_servers) PAGE_DATA.verified_servers = data.verified_servers;
+                if (vServers.length) PAGE_DATA.verified_servers = vServers;
             }
         }
 
-        async function loadAndPlayUrl(targetUrl, shouldBroadcast) {
+        async function loadNewVideoUrl(targetUrl, shouldBroadcast) {
             if (!targetUrl) return;
             const request = ++latest;
             try {
@@ -1223,11 +1400,26 @@ UI_TEMPLATE = """
                 const data = await response.json();
                 if (request !== latest) return;
                 if (!response.ok) throw new Error(data.error || "Could not load stream");
-                data.page_url = targetUrl;
+
+                const nextVideoId = (roomState.videoId || 1) + 1;
+                roomState.videoId = nextVideoId;
+                roomState.lockedVideoId = nextVideoId;
                 roomState.lastStreamUrl = data.stream_url;
                 roomState.pageUrl = targetUrl;
-                if (data.verified_servers) roomState.verifiedServers = data.verified_servers;
-                play(data);
+                roomState.verifiedServers = data.verified_servers || [];
+                roomState.currentServerIdx = 0;
+                roomState.triedServers = new Set([0]);
+                roomState.manualMirrorSelected = false;
+                roomState.localResume = { time: 0, playing: true, at: performance.now() };
+
+                play({
+                    stream_url: data.stream_url,
+                    media_kind: data.media_kind,
+                    page_url: targetUrl,
+                    verified_servers: roomState.verifiedServers,
+                    server_idx: 0
+                });
+
                 if (shouldBroadcast && roomState.id && roomState.isHost) {
                     pushHostControl(true);
                 }
@@ -1265,12 +1457,11 @@ UI_TEMPLATE = """
             });
         }
 
-        servers.forEach((button) => {
+        document.querySelectorAll("#serverList .server").forEach((button) => {
             button.addEventListener("click", async (event) => {
                 event.preventDefault();
-                if (roomState.id && !roomState.isHost) return;
-                servers.forEach((s) => s.classList.toggle("active", s === button));
-                await loadAndPlayUrl(button.dataset.url, true);
+                const idx = Number(button.dataset.idx || "0");
+                await selectLocalMirror(idx, true);
             });
         });
 
@@ -1510,10 +1701,28 @@ UI_TEMPLATE = """
             lastStreamUrl: PAGE_DATA ? PAGE_DATA.stream_url : null,
             pageUrl: PAGE_DATA ? PAGE_DATA.page_url : null,
             verifiedServers: PAGE_DATA ? (PAGE_DATA.verified_servers || []) : [],
+            videoId: 1,
+            lockedVideoId: 0,
+            currentServerIdx: 0,
+            triedServers: new Set([0]),
+            manualMirrorSelected: false,
+            streamHealthy: false,
+            localResume: null,
             applyingRemote: false,
             lastSeekAt: 0,
-            pendingRemoteState: null
+            pendingRemoteState: null,
+            stateFetchedAt: 0
         };
+
+        (function initInitialMedia() {
+            const m = getMediaEl();
+            if (m && PAGE_DATA && PAGE_DATA.stream_url) {
+                attachSource(m, PAGE_DATA.stream_url, () => autoSwitchNextServer(m));
+                bindMediaEvents(m);
+                startLoadWatchdog(m);
+                m.play().catch(showTapToPlay);
+            }
+        })();
 
         function closeAllOverlays() {
             drawer.classList.remove("open");
@@ -1618,8 +1827,9 @@ UI_TEMPLATE = """
                         body: JSON.stringify({
                             title: PAGE_DATA ? PAGE_DATA.title : "Watch Room",
                             page_url: PAGE_DATA ? PAGE_DATA.page_url : null,
-                            stream_url: PAGE_DATA ? PAGE_DATA.stream_url : null,
-                            verified_servers: PAGE_DATA ? (PAGE_DATA.verified_servers || []) : [],
+                            stream_url: roomState.lastStreamUrl || (PAGE_DATA ? PAGE_DATA.stream_url : null),
+                            verified_servers: roomState.verifiedServers || (PAGE_DATA ? PAGE_DATA.verified_servers : []),
+                            video_id: 1,
                             media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video",
                             thumbnail: PAGE_DATA ? PAGE_DATA.thumbnail : null,
                             host_name: nick,
@@ -1702,56 +1912,42 @@ UI_TEMPLATE = """
             });
         }
 
-        function restorePlayback(state) {
+        function loadGuestVideoFromState(state) {
+            roomState.pendingRemoteState = state;
+            roomState.stateFetchedAt = performance.now();
             if (state.page_url) roomState.pageUrl = state.page_url;
-            if (Array.isArray(state.verified_servers)) roomState.verifiedServers = state.verified_servers;
+            if (Array.isArray(state.verified_servers)) {
+                roomState.verifiedServers = state.verified_servers;
+            }
+            const vid = state.video_id || 1;
+            roomState.videoId = vid;
+            roomState.lockedVideoId = vid;
+            roomState.triedServers = new Set([0]);
+            roomState.manualMirrorSelected = false;
+            roomState.currentServerIdx = 0;
+
             const initialUrl = state.stream_url || (roomState.verifiedServers && roomState.verifiedServers[0]);
             if (!initialUrl) {
                 roomState.hostReady = true;
                 return;
             }
-            const start = performance.now();
-            roomState.lastStreamUrl = state.stream_url || initialUrl;
-            roomState.pendingRemoteState = state;
+            roomState.lastStreamUrl = initialUrl;
             play({
                 stream_url: initialUrl,
-                media_kind: state.media_kind,
+                media_kind: state.media_kind || "video",
                 page_url: state.page_url,
-                verified_servers: roomState.verifiedServers
+                verified_servers: roomState.verifiedServers,
+                server_idx: 0
             });
-            const m = getMediaEl();
-            const syncOnReady = () => {
-                roomState.applyingRemote = true;
-                const latestState = roomState.pendingRemoteState || state;
-                const passed = latestState.playing ? (latestState.age || 0) + (performance.now() - start) / 1000 : 0;
-                const target = (latestState.time || 0) + passed;
-                if (isFinite(target) && target > 0) {
-                    try {
-                        m.currentTime = target;
-                        roomState.lastSeekAt = performance.now();
-                    } catch (e) {}
-                }
-                if (latestState.playing) {
-                    m.play().catch(showTapToPlay);
-                } else {
-                    m.pause();
-                }
-                roomState.hostReady = true;
-                setTimeout(() => { roomState.applyingRemote = false; }, 600);
-            };
-            if (m.readyState >= 1) syncOnReady();
-            else m.addEventListener("loadedmetadata", syncOnReady, { once: true });
         }
 
         function updateRoomRoleUI() {
+            const thumbEl = $("mediaThumb");
+            if (thumbEl) thumbEl.hidden = true;
             $("roomHeaderActions").hidden = false;
             $("deleteRoomBtn").hidden = !roomState.isHost;
             const normalOpts = $("normalOptions");
             if (normalOpts) normalOpts.hidden = true;
-            const serverOpts = $("serverOptions");
-            if (serverOpts) serverOpts.hidden = !roomState.isHost;
-            const switchBar = $("hostSwitchForm");
-            if (switchBar) switchBar.hidden = !roomState.isHost;
             const mediaActs = $("mediaActions");
             if (mediaActs) mediaActs.hidden = true;
             const chatSec = $("roomChatSection");
@@ -1760,6 +1956,9 @@ UI_TEMPLATE = """
             if (pill) {
                 pill.hidden = false;
                 pill.textContent = roomState.isHost ? "Hosting" : "Synced";
+            }
+            if (roomState.verifiedServers && roomState.verifiedServers.length) {
+                renderServerButtons(roomState.verifiedServers, roomState.currentServerIdx);
             }
         }
 
@@ -1796,7 +1995,10 @@ UI_TEMPLATE = """
             roomState.lastSeekAt = 0;
             if (room.state) {
                 if (room.state.page_url) roomState.pageUrl = room.state.page_url;
-                if (Array.isArray(room.state.verified_servers)) roomState.verifiedServers = room.state.verified_servers;
+                if (Array.isArray(room.state.verified_servers) && room.state.verified_servers.length) {
+                    roomState.verifiedServers = room.state.verified_servers;
+                }
+                roomState.videoId = room.state.video_id || 1;
             }
 
             const urlObj = new URL(window.location.href);
@@ -1807,7 +2009,11 @@ UI_TEMPLATE = """
             const titleEl = $("mediaTitle");
             if (titleEl && room.title) titleEl.textContent = room.title;
 
-            if (!created) restorePlayback(room.state);
+            if (!created) {
+                loadGuestVideoFromState(room.state);
+            } else {
+                roomState.lockedVideoId = roomState.videoId;
+            }
 
             updateMembersUI(room.members || {});
             renderMessages(room.messages || []);
@@ -1861,10 +2067,6 @@ UI_TEMPLATE = """
             $("roomHeaderActions").hidden = true;
             const normalOpts = $("normalOptions");
             if (normalOpts) normalOpts.hidden = false;
-            const serverOpts = $("serverOptions");
-            if (serverOpts) serverOpts.hidden = false;
-            const switchBar = $("hostSwitchForm");
-            if (switchBar) switchBar.hidden = true;
             const mediaActs = $("mediaActions");
             if (mediaActs) mediaActs.hidden = !(PAGE_DATA && PAGE_DATA.stream_url);
             const chatSec = $("roomChatSection");
@@ -1878,41 +2080,16 @@ UI_TEMPLATE = """
             if (INIT_ROOM) window.location.href = "/";
         }
 
-        if ($("hostSwitchForm")) {
-            $("hostSwitchForm").addEventListener("submit", async (e) => {
-                e.preventDefault();
-                if (!roomState.id || !roomState.isHost) return;
-                const input = $("hostSwitchInput");
-                const rawUrl = input.value.trim();
-                if (!rawUrl) return;
-                input.value = "";
-                await loadAndPlayUrl(rawUrl, true);
-            });
-        }
-
-        function bindHostMediaEvents(media) {
-            if (!media) return;
-            ["play", "pause", "seeked"].forEach((evt) => {
-                media.addEventListener(evt, () => {
-                    if (evt === "seeked" && !roomState.isHost) {
-                        roomState.applyingRemote = false;
-                    }
-                    if (roomState.id && roomState.isHost && !roomState.applyingRemote) {
-                        pushHostControl(true);
-                    }
-                });
-            });
-        }
-
         function currentHostState() {
             const m = getMediaEl();
             const actuallyPlaying = m ? (!m.paused && !m.ended) : true;
             return {
                 playing: actuallyPlaying,
                 time: m ? m.currentTime : 0,
-                stream_url: PAGE_DATA ? PAGE_DATA.stream_url : roomState.lastStreamUrl,
-                page_url: PAGE_DATA ? PAGE_DATA.page_url : roomState.pageUrl,
-                verified_servers: PAGE_DATA ? (PAGE_DATA.verified_servers || []) : roomState.verifiedServers,
+                stream_url: roomState.lastStreamUrl || (PAGE_DATA ? PAGE_DATA.stream_url : null),
+                page_url: roomState.pageUrl || (PAGE_DATA ? PAGE_DATA.page_url : null),
+                verified_servers: roomState.verifiedServers || (PAGE_DATA ? PAGE_DATA.verified_servers : []),
+                video_id: roomState.videoId || 1,
                 media_kind: PAGE_DATA ? PAGE_DATA.media_kind : "video",
                 thumbnail: PAGE_DATA ? PAGE_DATA.thumbnail : null
             };
@@ -1987,12 +2164,22 @@ UI_TEMPLATE = """
 
         function applyRemotePlayback(state) {
             roomState.pendingRemoteState = state;
+            roomState.stateFetchedAt = performance.now();
             if (state.page_url) roomState.pageUrl = state.page_url;
-            if (Array.isArray(state.verified_servers)) roomState.verifiedServers = state.verified_servers;
-            if (state.stream_url && state.stream_url !== roomState.lastStreamUrl) {
-                restorePlayback(state);
+            if (Array.isArray(state.verified_servers) && state.verified_servers.length) {
+                const prevLen = (roomState.verifiedServers || []).length;
+                roomState.verifiedServers = state.verified_servers;
+                if (!prevLen) {
+                    renderServerButtons(roomState.verifiedServers, roomState.currentServerIdx);
+                }
+            }
+
+            const incomingVideoId = state.video_id || 1;
+            if (incomingVideoId !== roomState.lockedVideoId) {
+                loadGuestVideoFromState(state);
                 return;
             }
+
             const m = getMediaEl();
             if (!m) return;
 
@@ -2112,7 +2299,7 @@ UI_TEMPLATE = """
                         pBtn.type = "button";
                         pBtn.className = "play-link-btn";
                         pBtn.textContent = "Play";
-                        pBtn.addEventListener("click", () => loadAndPlayUrl(foundUrl, true));
+                        pBtn.addEventListener("click", () => loadNewVideoUrl(foundUrl, true));
                         div.appendChild(pBtn);
                     }
                 }
@@ -2512,6 +2699,10 @@ def make_state(data, old, now):
         if isinstance(raw_servers, list)
         else old.get("verified_servers", [])
     )
+    try:
+        video_id = int(data.get("video_id") or old.get("video_id") or 1)
+    except (TypeError, ValueError):
+        video_id = int(old.get("video_id") or 1)
     return {
         "playing": bool(data.get("playing", True)),
         "time": number(data.get("time")),
@@ -2519,6 +2710,7 @@ def make_state(data, old, now):
         "stream_url": url if is_web_url(url) else old.get("stream_url"),
         "page_url": page_url if is_web_url(page_url) else old.get("page_url"),
         "verified_servers": servers_list,
+        "video_id": video_id,
         "media_kind": "audio" if data.get("media_kind") == "audio" else "video",
     }
 
@@ -2671,13 +2863,13 @@ def api_room_events(room_id):
             with ROOM_COND:
                 room = ROOMS.get(room_id)
                 if not room:
-                    yield "data: {\"closed\":true}\n\n"
+                    yield 'data: {"closed":true}\n\n'
                     break
                 if room.get("version", 0) == last_ver:
                     ROOM_COND.wait(timeout=15)
                 room = ROOMS.get(room_id)
                 if not room:
-                    yield "data: {\"closed\":true}\n\n"
+                    yield 'data: {"closed":true}\n\n'
                     break
                 cur_ver = room.get("version", 0)
                 if cur_ver != last_ver:
@@ -2720,6 +2912,7 @@ def api_sync_room(room_id):
             new_state = make_state(host_state, old_state, time.time())
             if (
                 new_state["playing"] != old_state.get("playing")
+                or new_state["video_id"] != old_state.get("video_id")
                 or new_state["stream_url"] != old_state.get("stream_url")
                 or abs(new_state["time"] - old_state.get("time", 0)) > 1.2
             ):
