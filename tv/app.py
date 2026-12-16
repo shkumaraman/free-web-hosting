@@ -1,5 +1,7 @@
 import gzip
 import hmac
+import http.client
+import io
 import ipaddress
 import json
 import os
@@ -9,14 +11,18 @@ import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from urllib.error import HTTPError
 from urllib.parse import unquote, urlencode, urljoin, urlparse
+from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
-import requests
 from bs4 import BeautifulSoup
 from flask import Flask, Response, jsonify, render_template_string, request, stream_with_context
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 app = Flask(__name__)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 SITEMAP_URL = "https://filmyzilla104.com/sitemap.xml"
 BASE_URL = f"{urlparse(SITEMAP_URL).scheme}://{urlparse(SITEMAP_URL).netloc}"
@@ -45,6 +51,9 @@ ROOMS_LOCK = threading.Lock()
 ROOM_COND = threading.Condition(ROOMS_LOCK)
 ROOM_TTL = 14400
 
+RATE_LOCK = threading.Lock()
+RATE_BUCKETS = {}
+
 JUNK_TEXT = re.compile(
     r"\[email\s*protected\]|DMCA\s*Complaint(\s*\(\s*Instant\s*Removal\s*\))?",
     re.IGNORECASE,
@@ -69,6 +78,29 @@ META_VIDEO_RE = re.compile(
 )
 
 
+def client_ip():
+    return request.remote_addr or "0.0.0.0"
+
+
+def allow_rate(bucket_key, limit=40, window=60):
+    now = time.monotonic()
+    with RATE_LOCK:
+        dq = RATE_BUCKETS.get(bucket_key)
+        if dq is None:
+            dq = deque()
+            RATE_BUCKETS[bucket_key] = dq
+        while dq and now - dq[0] > window:
+            dq.popleft()
+        if len(dq) >= limit:
+            return False
+        dq.append(now)
+        if len(RATE_BUCKETS) > 10000:
+            for k in list(RATE_BUCKETS)[:2000]:
+                if not RATE_BUCKETS[k] or now - RATE_BUCKETS[k][-1] > window:
+                    del RATE_BUCKETS[k]
+        return True
+
+
 def clean_text(text):
     return " ".join(JUNK_TEXT.sub(" ", text).split()).strip(" -|:,")
 
@@ -85,44 +117,160 @@ def is_web_url(url):
     )
 
 
-def is_public_url(url):
+def resolve_public_ip(url):
     if not is_web_url(url):
-        return False
+        return None
     parsed = urlparse(url)
     if parsed.port not in (None, 80, 443):
-        return False
-    hostname = parsed.hostname
+        return None
+    hostname = (parsed.hostname or "").lower()
     if not hostname:
-        return False
+        return None
     try:
         infos = socket.getaddrinfo(hostname, None)
-        if not infos:
-            return False
-        for info in infos:
-            ip = ipaddress.ip_address(info[4][0].split("%")[0])
-            mapped = getattr(ip, "ipv4_mapped", None)
-            if mapped:
-                ip = mapped
-            if not ip.is_global:
-                return False
-        return True
     except (OSError, ValueError, TypeError):
-        return False
+        return None
+    if not infos:
+        return None
+    chosen = None
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        except ValueError:
+            return None
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped:
+            ip = mapped
+        if not ip.is_global:
+            return None
+        if chosen is None:
+            chosen = str(ip)
+    return chosen
 
 
-def safe_get(session, url, **kwargs):
-    for _ in range(6):
-        if not is_public_url(url):
-            raise ValueError("Blocked URL")
-        resp = session.get(url, allow_redirects=False, **kwargs)
-        if not resp.is_redirect:
-            return resp
-        location = resp.headers.get("Location")
-        resp.close()
-        if not location:
-            raise ValueError("Bad redirect")
-        url = urljoin(url, location)
-    raise ValueError("Too many redirects")
+def is_public_url(url):
+    return resolve_public_ip(url) is not None
+
+
+class PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, port=None, pinned_ip=None, **kwargs):
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, port=None, pinned_ip=None, **kwargs):
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self.sock = sock
+            self._tunnel()
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+class PinnedHTTPHandler(HTTPHandler):
+    def __init__(self, pinned):
+        super().__init__()
+        self._pinned = pinned
+
+    def http_open(self, req):
+        return self.do_open(
+            lambda host, **kw: PinnedHTTPConnection(host, pinned_ip=self._pinned[host.split(":")[0].lower()], **kw),
+            req,
+        )
+
+
+class PinnedHTTPSHandler(HTTPSHandler):
+    def __init__(self, pinned):
+        super().__init__()
+        self._pinned = pinned
+
+    def https_open(self, req):
+        return self.do_open(
+            lambda host, **kw: PinnedHTTPSConnection(host, pinned_ip=self._pinned[host.split(":")[0].lower()], **kw),
+            req,
+        )
+
+
+class SafeRedirect(HTTPRedirectHandler):
+    def __init__(self, pinned):
+        super().__init__()
+        self._pinned = pinned
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        ip = resolve_public_ip(newurl)
+        if not ip:
+            raise HTTPError(newurl, code, "Blocked redirect", headers, fp)
+        host = (urlparse(newurl).hostname or "").lower()
+        self._pinned[host] = ip
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class PinnedResponse:
+    def __init__(self, raw_resp):
+        self._resp = raw_resp
+        self.url = raw_resp.geturl()
+        self.status_code = getattr(raw_resp, "status", 200)
+        self.headers = {k: v for k, v in raw_resp.headers.items()}
+
+    @property
+    def ok(self):
+        return 200 <= self.status_code < 400
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise ValueError(f"HTTP {self.status_code}")
+
+    def iter_content(self, chunk_size=16384):
+        while True:
+            chunk = self._resp.read(chunk_size)
+            if not chunk:
+                break
+            yield chunk
+
+    def close(self):
+        try:
+            self._resp.close()
+        except Exception:
+            pass
+
+
+def safe_get(url, headers=None, timeout=15):
+    ip = resolve_public_ip(url)
+    if not ip:
+        raise ValueError("Blocked URL")
+    host = (urlparse(url).hostname or "").lower()
+    pinned = {host: ip}
+    opener = build_opener(ProxyHandler({}), PinnedHTTPHandler(pinned), PinnedHTTPSHandler(pinned), SafeRedirect(pinned))
+    req_headers = dict(HEADERS)
+    if headers:
+        req_headers.update(headers)
+    req = Request(url, headers=req_headers)
+    try:
+        raw = opener.open(req, timeout=timeout)
+        return PinnedResponse(raw)
+    except HTTPError as e:
+        e.close()
+        raise ValueError(f"HTTP {e.code}")
+
+
+def read_limited(resp, max_bytes):
+    chunks = []
+    total = 0
+    for chunk in resp.iter_content(chunk_size=16384):
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError("Response too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def read_html(resp, max_bytes=524288):
@@ -136,12 +284,27 @@ def read_html(resp, max_bytes=524288):
         if total >= max_bytes:
             break
     raw = b"".join(chunks)[:max_bytes]
-    content_type = resp.headers.get("Content-Type", "").lower()
-    encoding = resp.encoding if "charset" in content_type and resp.encoding else "utf-8"
+    ctype = ""
+    for k, v in resp.headers.items():
+        if k.lower() == "content-type":
+            ctype = v.lower()
+            break
+    encoding = "utf-8"
+    m = re.search(r"charset=([^\s;]+)", ctype)
+    if m:
+        encoding = m.group(1).strip("\"'")
     try:
         return raw.decode(encoding, errors="replace")
     except LookupError:
         return raw.decode("utf-8", errors="replace")
+
+
+def header_ci(resp, name):
+    target = name.lower()
+    for k, v in resp.headers.items():
+        if k.lower() == target:
+            return v
+    return ""
 
 
 def extract_thumbnail(soup, base_url):
@@ -163,11 +326,17 @@ def extract_thumbnail(soup, base_url):
 
 def fetch_sitemap(sitemap_url):
     try:
-        resp = safe_get(requests, sitemap_url, headers=HEADERS, timeout=30)
-        resp.raise_for_status()
-        content = resp.content
+        resp = safe_get(sitemap_url, timeout=30)
+        try:
+            resp.raise_for_status()
+            content = read_limited(resp, 5 * 1024 * 1024)
+        finally:
+            resp.close()
         if content[:2] == b"\x1f\x8b":
-            content = gzip.decompress(content)
+            with gzip.GzipFile(fileobj=io.BytesIO(content)) as gz:
+                content = gz.read(25 * 1024 * 1024 + 1)
+                if len(content) > 25 * 1024 * 1024:
+                    raise ValueError("Sitemap too large")
         root = ET.fromstring(content.strip())
         is_index = root.tag.split("}")[-1] == "sitemapindex"
         items = []
@@ -261,9 +430,9 @@ def search_urls(query, skip_pages=False, limit=None):
 
 
 def fetch_page_meta(url, max_bytes=262144):
-    resp = safe_get(requests, url, headers=HEADERS, timeout=8, stream=True)
+    resp = safe_get(url, timeout=8)
     try:
-        if "text/html" in resp.headers.get("Content-Type", "").lower():
+        if "text/html" in header_ci(resp, "Content-Type").lower():
             soup = BeautifulSoup(read_html(resp, max_bytes), "html.parser")
             if resp.ok:
                 if not TITLE_CACHE.get(url) and soup.title and soup.title.string:
@@ -370,10 +539,10 @@ def extract_touch_links(soup, base_url):
 def is_playable_response(resp):
     if resp.status_code >= 400:
         return False
-    ctype = resp.headers.get("Content-Type", "").lower()
+    ctype = header_ci(resp, "Content-Type").lower()
     if "text/html" in ctype or "application/json" in ctype or "text/plain" in ctype:
         return False
-    disp = resp.headers.get("Content-Disposition", "").lower()
+    disp = header_ci(resp, "Content-Disposition").lower()
     path = urlparse(resp.url).path.lower()
     return (
         "video/" in ctype
@@ -385,26 +554,23 @@ def is_playable_response(resp):
     )
 
 
-def get_final_cdn_url(url, session, referer=None):
+def get_final_cdn_url(url, referer=None):
     req_headers = {"Referer": referer} if referer else {}
-    resp = safe_get(session, url, headers=req_headers, timeout=15, stream=True)
+    resp = safe_get(url, headers=req_headers, timeout=15)
     try:
         if not is_playable_response(resp):
             return None, ""
-        return resp.url, resp.headers.get("Content-Type", "").lower()
+        return resp.url, header_ci(resp, "Content-Type").lower()
     finally:
         resp.close()
 
 
 def resolve_page_or_media(target_url):
-    session = requests.Session()
-    session.headers.update(HEADERS)
-
-    resp = safe_get(session, target_url, timeout=15, stream=True)
+    resp = safe_get(target_url, timeout=15)
     try:
         resp.raise_for_status()
         final_url = resp.url
-        content_type = resp.headers.get("Content-Type", "").lower()
+        content_type = header_ci(resp, "Content-Type").lower()
         path = urlparse(final_url).path.lower()
 
         if is_playable_response(resp):
@@ -481,7 +647,7 @@ def resolve_page_or_media(target_url):
     media_kind = "video"
     for server in verified_servers[:5]:
         try:
-            cand, ctype = get_final_cdn_url(server, session, referer=final_url)
+            cand, ctype = get_final_cdn_url(server, referer=final_url)
             if cand:
                 direct_stream = cand
                 if "audio/" in ctype or ".mp3" in cand.lower() or ".m4a" in cand.lower():
@@ -537,13 +703,13 @@ def cleanup_rooms():
         active_members = {
             pid: m
             for pid, m in room["members"].items()
-            if now - m["last_seen"] < 45
+            if now - m["last_seen"] < 120
         }
         if len(active_members) != len(room["members"]):
             room["members"] = active_members
             bump_room(room)
         if not active_members:
-            if now - room["last_active"] > 45:
+            if now - room["last_active"] > 120:
                 stale.append(rid)
             continue
         ensure_host(room)
@@ -1159,24 +1325,24 @@ UI_TEMPLATE = """
         }
 
         function computeSyncTarget() {
-            if (roomState.id && !roomState.isHost && roomState.pendingRemoteState) {
-                const st = roomState.pendingRemoteState;
+            const st = roomState.pendingRemoteState;
+            const res = roomState.localResume;
+            const fromState = () => {
+                if (!st) return null;
                 const since = roomState.stateFetchedAt ? (performance.now() - roomState.stateFetchedAt) / 1000 : 0;
-                const elapsed = st.playing ? Math.max(0, (st.age || 0) + since) : 0;
                 return {
-                    time: (st.time || 0) + elapsed,
+                    time: (st.time || 0) + (st.playing ? (st.age || 0) + since : 0),
                     playing: !!st.playing
                 };
-            }
-            if (roomState.localResume) {
-                const res = roomState.localResume;
-                const elapsed = res.playing ? Math.max(0, (performance.now() - res.at) / 1000) : 0;
+            };
+            const fromRes = () => {
+                if (!res) return null;
                 return {
-                    time: (res.time || 0) + elapsed,
+                    time: (res.time || 0) + (res.playing ? (performance.now() - res.at) / 1000 : 0),
                     playing: !!res.playing
                 };
-            }
-            return null;
+            };
+            return roomState.isHost ? (fromRes() || fromState()) : (fromState() || fromRes());
         }
 
         function applySyncAfterLoad(media) {
@@ -1184,30 +1350,31 @@ UI_TEMPLATE = """
             let applied = false;
             const doSync = () => {
                 if (applied) return;
-                const targetInfo = computeSyncTarget();
-                if (!targetInfo) {
-                    roomState.hostReady = true;
-                    return;
-                }
                 applied = true;
-                roomState.applyingRemote = true;
-                if (isFinite(targetInfo.time) && targetInfo.time > 0) {
-                    try {
-                        media.currentTime = targetInfo.time;
-                        roomState.lastSeekAt = performance.now();
-                    } catch (e) {}
+                const targetInfo = computeSyncTarget();
+                if (targetInfo) {
+                    roomState.applyingRemote = true;
+                    if (isFinite(targetInfo.time) && targetInfo.time > 0) {
+                        try {
+                            media.currentTime = targetInfo.time;
+                            roomState.lastSeekAt = performance.now();
+                        } catch (e) {}
+                    }
+                    if (targetInfo.playing) {
+                        media.play().catch(showTapToPlay);
+                    } else {
+                        media.pause();
+                    }
+                    roomState.localResume = null;
+                    if (roomState.isHost) {
+                        roomState.pendingRemoteState = null;
+                    }
+                    setTimeout(() => { roomState.applyingRemote = false; }, 600);
                 }
-                if (targetInfo.playing) {
-                    media.play().catch(showTapToPlay);
-                } else {
-                    media.pause();
-                }
-                roomState.localResume = null;
                 roomState.hostReady = true;
                 if (roomState.id && roomState.isHost) {
                     pushHostControl(true);
                 }
-                setTimeout(() => { roomState.applyingRemote = false; }, 600);
             };
             if (media.readyState >= 1) {
                 doSync();
@@ -1254,12 +1421,8 @@ UI_TEMPLATE = """
                         media_kind: data.media_kind || "video",
                         page_url: srvUrl,
                         verified_servers: list,
-                        server_idx: idx,
-                        is_mirror_switch: true
+                        server_idx: idx
                     });
-                    if (roomState.id && roomState.isHost) {
-                        pushHostControl(true);
-                    }
                     return true;
                 }
             } catch (e) {} finally {
@@ -1272,8 +1435,7 @@ UI_TEMPLATE = """
                 media_kind: (PAGE_DATA && PAGE_DATA.media_kind) || "video",
                 page_url: srvUrl,
                 verified_servers: list,
-                server_idx: idx,
-                is_mirror_switch: true
+                server_idx: idx
             });
             return true;
         }
@@ -1336,6 +1498,9 @@ UI_TEMPLATE = """
 
         function play(data) {
             clearLoadWatchdog();
+            if (roomState.isHost) {
+                roomState.hostReady = false;
+            }
             const thumbEl = $("mediaThumb");
             if (thumbEl) thumbEl.hidden = true;
             roomState.streamHealthy = false;
@@ -1410,6 +1575,7 @@ UI_TEMPLATE = """
                 roomState.currentServerIdx = 0;
                 roomState.triedServers = new Set([0]);
                 roomState.manualMirrorSelected = false;
+                roomState.pendingRemoteState = null;
                 roomState.localResume = { time: 0, playing: true, at: performance.now() };
 
                 play({
@@ -1689,6 +1855,7 @@ UI_TEMPLATE = """
             nick: localStorage.getItem("sb_nick") || "",
             isHost: false,
             lastMsgId: 0,
+            lastSigId: 0,
             syncTimer: null,
             eventSource: null,
             syncing: false,
@@ -1835,7 +2002,7 @@ UI_TEMPLATE = """
                             host_name: nick,
                             password: password,
                             playing: actuallyPlaying,
-                            time: m ? m.currentTime : 0
+                            time: m && m.readyState >= 1 ? m.currentTime : 0
                         })
                     });
                     const data = await res.json();
@@ -1992,6 +2159,7 @@ UI_TEMPLATE = """
             roomState.id = room.id;
             roomState.isHost = isHost;
             roomState.lastMsgId = 0;
+            roomState.lastSigId = 0;
             roomState.lastSeekAt = 0;
             if (room.state) {
                 if (room.state.page_url) roomState.pageUrl = room.state.page_url;
@@ -2082,6 +2250,7 @@ UI_TEMPLATE = """
 
         function currentHostState() {
             const m = getMediaEl();
+            if (m && m.readyState < 1) return null;
             const actuallyPlaying = m ? (!m.paused && !m.ended) : true;
             return {
                 playing: actuallyPlaying,
@@ -2097,6 +2266,8 @@ UI_TEMPLATE = """
 
         function pushHostControl(force) {
             if (!roomState.id || !roomState.isHost || !roomState.hostReady) return;
+            const hs = force ? currentHostState() : null;
+            if (force && !hs) return;
             fetch("/api/rooms/" + encodeURIComponent(roomState.id) + "/sync", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
@@ -2104,7 +2275,8 @@ UI_TEMPLATE = """
                     token: roomState.token,
                     mic: roomState.micOn,
                     last_msg_id: roomState.lastMsgId,
-                    host_state: force ? currentHostState() : null
+                    last_sig_id: roomState.lastSigId,
+                    host_state: hs
                 })
             }).catch(() => {});
         }
@@ -2114,6 +2286,7 @@ UI_TEMPLATE = """
             roomState.syncing = true;
             const msgsToSend = roomState.outboxMsgs.splice(0);
             const sigsToSend = roomState.outboxSignals.splice(0);
+            const hs = roomState.isHost && roomState.hostReady ? currentHostState() : null;
 
             try {
                 const res = await fetch("/api/rooms/" + encodeURIComponent(roomState.id) + "/sync", {
@@ -2123,9 +2296,10 @@ UI_TEMPLATE = """
                         token: roomState.token,
                         mic: roomState.micOn,
                         last_msg_id: roomState.lastMsgId,
+                        last_sig_id: roomState.lastSigId,
                         messages: msgsToSend,
                         signals: sigsToSend,
-                        host_state: roomState.isHost && roomState.hostReady ? currentHostState() : null
+                        host_state: hs
                     })
                 });
                 const data = await res.json();
@@ -2180,6 +2354,18 @@ UI_TEMPLATE = """
                 return;
             }
 
+            if (!roomState.streamHealthy && !roomState.manualMirrorSelected && state.stream_url && state.stream_url !== roomState.lastStreamUrl) {
+                roomState.lastStreamUrl = state.stream_url;
+                play({
+                    stream_url: state.stream_url,
+                    media_kind: state.media_kind || "video",
+                    page_url: state.page_url,
+                    verified_servers: roomState.verifiedServers,
+                    server_idx: roomState.currentServerIdx
+                });
+                return;
+            }
+
             const m = getMediaEl();
             if (!m) return;
 
@@ -2190,7 +2376,7 @@ UI_TEMPLATE = """
                 m.pause();
             }
 
-            if (m.readyState < 1) return;
+            if (m.readyState < 2) return;
 
             roomState.applyingRemote = true;
             const elapsed = state.playing ? Math.max(0, state.age || 0) : 0;
@@ -2201,7 +2387,7 @@ UI_TEMPLATE = """
             const now = performance.now();
 
             if (!m.seeking && isFinite(targetTime)) {
-                if (absDiff > 2.5 && (now - roomState.lastSeekAt > 2500 || !state.playing)) {
+                if (absDiff > 2.5 && (now - roomState.lastSeekAt > 5000 || !state.playing)) {
                     try {
                         m.currentTime = targetTime;
                         roomState.lastSeekAt = now;
@@ -2232,9 +2418,10 @@ UI_TEMPLATE = """
         function updateMembersUI(members) {
             const entries = Object.entries(members);
             const me = members[roomState.peerId];
-            if (me && me.is_host && !roomState.isHost) {
-                roomState.isHost = true;
-                roomState.hostReady = true;
+            if (me && !!me.is_host !== roomState.isHost) {
+                roomState.isHost = !!me.is_host;
+                roomState.hostReady = !!me.is_host;
+                if (me.is_host) roomState.pendingRemoteState = null;
                 updateRoomRoleUI();
             }
 
@@ -2440,6 +2627,8 @@ UI_TEMPLATE = """
 
         async function handleIncomingSignals(signals) {
             for (const sig of signals) {
+                if (sig.id && sig.id <= roomState.lastSigId) continue;
+                if (sig.id) roomState.lastSigId = sig.id;
                 const pc = createPeerConnection(sig.from, false);
                 try {
                     if (sig.type === "ice") {
@@ -2613,6 +2802,8 @@ def api_suggest():
 
 @app.route("/thumb")
 def thumb():
+    if not allow_rate(f"thumb:{client_ip()}", limit=90, window=60):
+        return jsonify(thumb=None), 429
     url = request.args.get("url", "").strip()
     if not is_web_url(url):
         return jsonify(thumb=None), 400
@@ -2626,6 +2817,8 @@ def thumb():
 
 @app.route("/stream")
 def stream():
+    if not allow_rate(f"stream:{client_ip()}", limit=30, window=60):
+        return jsonify(error="Too many requests"), 429
     url = request.args.get("url", "").strip()
     if not url.startswith(("http://", "https://")):
         return jsonify(error="Invalid URL"), 400
@@ -2667,6 +2860,9 @@ def watch(direct_url=None):
                 "other_links": [],
             }
         return render_page(data=data, room_info=room_info)
+
+    if not allow_rate(f"watch:{client_ip()}", limit=30, window=60):
+        return render_page(error="Too many requests. Try again in a minute."), 429
 
     target_url = direct_url or request.args.get("url", "").strip()
     if not target_url.startswith(("http://", "https://")):
@@ -2780,6 +2976,9 @@ def api_list_rooms():
 
 @app.route("/api/rooms", methods=["POST"])
 def api_create_room():
+    ip = client_ip()
+    if not allow_rate(f"create:{ip}", limit=10, window=60):
+        return jsonify(error="Too many rooms created"), 429
     body = request.get_json(silent=True) or {}
     name = text_of(body.get("host_name"), 24, "Host")
     raw_thumb = body.get("thumbnail")
@@ -2795,13 +2994,15 @@ def api_create_room():
         "last_active": now,
         "version": 1,
         "state": make_state(body, {}, now),
-        "users": {token: {"pid": uuid.uuid4().hex[:10], "name": name, "host": True}},
+        "users": {token: {"pid": uuid.uuid4().hex[:10], "name": name, "host": True, "ip": ip}},
         "members": {},
         "msg_seq": 0,
         "messages": [],
+        "sig_seq": 0,
         "signals": {},
         "fails": [],
         "kicked": set(),
+        "kicked_ips": set(),
     }
     touch(room, room["users"][token])
     add_message(room, system=True, text=f"{name} created the room")
@@ -2815,19 +3016,21 @@ def api_create_room():
 
 @app.route("/api/rooms/<room_id>/join", methods=["POST"])
 def api_join_room(room_id):
+    ip = client_ip()
     body = request.get_json(silent=True) or {}
     with ROOMS_LOCK:
         cleanup_rooms()
         room = ROOMS.get(room_id)
         if not room:
             return jsonify(error="Room not found or ended"), 404
-        if str(body.get("token") or "") in room["kicked"]:
-            return jsonify(error="You were removed from this room"), 403
         user = find_user(room, body)
+        if str(body.get("token") or "") in room["kicked"] or (not user and ip in room["kicked_ips"]):
+            return jsonify(error="You were removed from this room"), 403
         if user:
             token = str(body["token"])
             room["members"].pop(user["pid"], None)
             user["pid"] = uuid.uuid4().hex[:10]
+            user["ip"] = ip
         else:
             now = time.time()
             room["fails"] = [t for t in room["fails"] if now - t < 60]
@@ -2840,7 +3043,7 @@ def api_join_room(room_id):
                 room["fails"].append(now)
                 return jsonify(error="Wrong room password"), 403
             token = uuid.uuid4().hex
-            user = {"pid": uuid.uuid4().hex[:10], "name": "Guest", "host": False}
+            user = {"pid": uuid.uuid4().hex[:10], "name": "Guest", "host": False, "ip": ip}
             room["users"][token] = user
         user["name"] = text_of(body.get("name"), 24, user["name"])
         touch(room, user)
@@ -2862,21 +3065,18 @@ def api_room_events(room_id):
         while True:
             with ROOM_COND:
                 room = ROOMS.get(room_id)
-                if not room:
-                    yield 'data: {"closed":true}\n\n'
-                    break
-                if room.get("version", 0) == last_ver:
+                if room and room.get("version", 0) == last_ver:
                     ROOM_COND.wait(timeout=15)
                 room = ROOMS.get(room_id)
-                if not room:
-                    yield 'data: {"closed":true}\n\n'
-                    break
-                cur_ver = room.get("version", 0)
-                if cur_ver != last_ver:
-                    last_ver = cur_ver
-                    yield f"data: {json.dumps({'v': cur_ver})}\n\n"
-                else:
-                    yield ": ping\n\n"
+                ver = room.get("version", 0) if room else None
+            if ver is None:
+                yield 'data: {"closed":true}\n\n'
+                return
+            if ver != last_ver:
+                last_ver = ver
+                yield f"data: {json.dumps({'v': ver})}\n\n"
+            else:
+                yield ": ping\n\n"
 
     return Response(
         stream_with_context(stream_events()),
@@ -2908,13 +3108,15 @@ def api_sync_room(room_id):
 
         host_state = body.get("host_state")
         if user["host"] and isinstance(host_state, dict):
-            old_state = room["state"]
-            new_state = make_state(host_state, old_state, time.time())
+            now = time.time()
+            old = room["state"]
+            expected = old["time"] + ((now - old["updated_at"]) if old.get("playing") else 0)
+            new_state = make_state(host_state, old, now)
             if (
-                new_state["playing"] != old_state.get("playing")
-                or new_state["video_id"] != old_state.get("video_id")
-                or new_state["stream_url"] != old_state.get("stream_url")
-                or abs(new_state["time"] - old_state.get("time", 0)) > 1.2
+                new_state["playing"] != old.get("playing")
+                or new_state["video_id"] != old.get("video_id")
+                or new_state["stream_url"] != old.get("stream_url")
+                or abs(new_state["time"] - expected) > 1.5
             ):
                 changed = True
             room["state"] = new_state
@@ -2929,20 +3131,27 @@ def api_sync_room(room_id):
 
         for sig in list(body.get("signals") or [])[:120]:
             if isinstance(sig, dict) and sig.get("to") in room["members"]:
+                room["sig_seq"] += 1
                 queue = room["signals"].setdefault(sig["to"], [])
-                queue.append(dict(sig, **{"from": pid}))
+                queue.append(dict(sig, **{"from": pid, "id": room["sig_seq"]}))
                 del queue[:-150]
                 changed = True
 
         if changed:
             bump_room(room)
 
-        last = int(number(body.get("last_msg_id")))
+        last_msg = int(number(body.get("last_msg_id")))
+        last_sig = int(number(body.get("last_sig_id")))
+        sig_queue = room["signals"].get(pid, [])
+        if sig_queue:
+            room["signals"][pid] = [s for s in sig_queue if s["id"] > last_sig]
+        pending_sigs = [s for s in room["signals"].get(pid, [])]
+
         return jsonify(
             state=live_state(room),
             members=room["members"],
-            messages=[m for m in room["messages"] if m["id"] > last],
-            signals=room["signals"].pop(pid, []),
+            messages=[m for m in room["messages"] if m["id"] > last_msg],
+            signals=pending_sigs,
         )
 
 
@@ -2966,6 +3175,8 @@ def api_kick_member(room_id):
         if target_token:
             kicked_user = room["users"].pop(target_token)
             room["kicked"].add(target_token)
+            if kicked_user.get("ip"):
+                room["kicked_ips"].add(kicked_user["ip"])
             room["members"].pop(target_pid, None)
             room["signals"].pop(target_pid, None)
             add_message(room, system=True, text=f"{kicked_user['name']} was removed")
