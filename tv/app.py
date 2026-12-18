@@ -24,7 +24,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 app = Flask(__name__)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
-SITEMAP_URL = "https://filmyzilla104.com/sitemap.xml"
+SITEMAP_URL = "https://filmyzilla108.com/sitemap.xml"
 BASE_URL = f"{urlparse(SITEMAP_URL).scheme}://{urlparse(SITEMAP_URL).netloc}"
 
 HEADERS = {
