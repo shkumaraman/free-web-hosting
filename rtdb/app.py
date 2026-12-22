@@ -13,7 +13,7 @@ import types
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from fastapi import (
     Body,
@@ -55,19 +55,39 @@ AUTH_SECRET = os.getenv("AUTH_SECRET")
 AUTH_ALGORITHM = os.getenv("AUTH_ALGORITHM", "HS256")
 AUTH_EMULATOR = os.getenv("AUTH_EMULATOR", "false").lower() in ("1", "true", "yes")
 
+LOCAL_FLUSH_INTERVAL = int(os.getenv("LOCAL_FLUSH_INTERVAL", "20"))
+CLOUD_SYNC_INTERVAL = int(os.getenv("CLOUD_SYNC_INTERVAL", "300"))
+EPHEMERAL_ROOTS: Set[str] = {
+    p.strip().strip("/")
+    for p in os.getenv("EPHEMERAL_ROOTS", "").split(",")
+    if p.strip().strip("/")
+}
+WS_QUEUE_MAX = int(os.getenv("WS_QUEUE_MAX", "300"))
+MAX_INDEX_CACHE = int(os.getenv("MAX_INDEX_CACHE", "200"))
+
 DATABASE: Dict[str, Any] = {}
 RULES: Dict[str, Any] = {}
 INDEX_CACHE: Dict[str, Dict[str, List[tuple]]] = {}
 db_lock = asyncio.Lock()
 
-subscriptions: Dict[str, Dict[WebSocket, Optional[Dict[str, Any]]]] = {}
+
+class _SubNode:
+    __slots__ = ("subs", "children")
+
+    def __init__(self):
+        self.subs: Dict[WebSocket, Optional[Dict[str, Any]]] = {}
+        self.children: Dict[str, "_SubNode"] = {}
+
+
+SUB_ROOT = _SubNode()
+ws_subs: Dict[WebSocket, Set[str]] = {}
 active_websockets: Set[WebSocket] = set()
 ws_disconnect_ops: Dict[WebSocket, Dict[str, tuple]] = {}
 ws_queues: Dict[WebSocket, asyncio.Queue] = {}
-WS_QUEUE_MAX = int(os.getenv("WS_QUEUE_MAX", "300"))
 broadcast_queue: Optional[asyncio.Queue] = None
 
 DB_DIRTY = False
+CLOUD_DIRTY = False
 PULL_OK = False
 
 STORAGE_DIR = os.getenv("STORAGE_DIR", "./data")
@@ -88,6 +108,7 @@ except Exception:
 
 PUSH_CHARS = "-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz"
 ATTACHMENT_EXTS = {".html", ".htm", ".svg", ".xml", ".xhtml", ".js", ".mjs", ".swf"}
+NO_STORE_HEADERS = {"Cache-Control": "no-store, max-age=0"}
 
 
 def _clean_str(val: str) -> str:
@@ -126,6 +147,34 @@ def dumps_str(obj: Any, indent: Optional[int] = None) -> str:
         return json.dumps(obj, indent=indent, ensure_ascii=True)
 
 
+def fast_clone(val: Any) -> Any:
+    if val is None or isinstance(val, (str, int, float, bool)):
+        return val
+    if orjson is not None:
+        try:
+            return orjson.loads(orjson.dumps(val))
+        except Exception:
+            pass
+    return copy.deepcopy(val)
+
+
+def _values_equal(a: Any, b: Any) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, dict) and isinstance(b, dict):
+        if len(a) != len(b):
+            return False
+        for k, va in a.items():
+            if k not in b or not _values_equal(va, b[k]):
+                return False
+        return True
+    if isinstance(a, list) and isinstance(b, list):
+        if len(a) != len(b):
+            return False
+        return all(_values_equal(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def jresp(obj: Any, status_code: int = 200, headers: Optional[Dict[str, str]] = None) -> Response:
     return Response(
         content=dumps_bytes(obj),
@@ -133,6 +182,71 @@ def jresp(obj: Any, status_code: int = 200, headers: Optional[Dict[str, str]] = 
         media_type="application/json",
         headers=headers,
     )
+
+
+def has_any_subscribers() -> bool:
+    return bool(SUB_ROOT.subs or SUB_ROOT.children)
+
+
+def sub_add(path: str, ws: WebSocket, q_spec: Optional[Dict[str, Any]]):
+    parts = [p for p in path.split("/") if p] if path else []
+    node = SUB_ROOT
+    for p in parts:
+        nxt = node.children.get(p)
+        if nxt is None:
+            nxt = _SubNode()
+            node.children[p] = nxt
+        node = nxt
+    node.subs[ws] = q_spec
+    ws_subs.setdefault(ws, set()).add(path)
+
+
+def sub_remove(path: str, ws: WebSocket):
+    parts = [p for p in path.split("/") if p] if path else []
+    stack: List[Tuple[_SubNode, str, _SubNode]] = []
+    node = SUB_ROOT
+    for p in parts:
+        nxt = node.children.get(p)
+        if nxt is None:
+            break
+        stack.append((node, p, nxt))
+        node = nxt
+    else:
+        node.subs.pop(ws, None)
+        while stack:
+            parent, key, child = stack.pop()
+            if not child.subs and not child.children:
+                parent.children.pop(key, None)
+            else:
+                break
+    paths = ws_subs.get(ws)
+    if paths is not None:
+        paths.discard(path)
+        if not paths:
+            ws_subs.pop(ws, None)
+
+
+def sub_remove_ws(ws: WebSocket):
+    paths = ws_subs.pop(ws, None)
+    if paths:
+        for p in paths:
+            parts = [seg for seg in p.split("/") if seg] if p else []
+            stack: List[Tuple[_SubNode, str, _SubNode]] = []
+            node = SUB_ROOT
+            for seg in parts:
+                nxt = node.children.get(seg)
+                if nxt is None:
+                    break
+                stack.append((node, seg, nxt))
+                node = nxt
+            else:
+                node.subs.pop(ws, None)
+                while stack:
+                    parent, key, child = stack.pop()
+                    if not child.subs and not child.children:
+                        parent.children.pop(key, None)
+                    else:
+                        break
 
 
 class AuthContext:
@@ -256,24 +370,41 @@ async def run_cloud_delete(relative_path: str):
     await asyncio.to_thread(_delete_sync, relative_path)
 
 
-async def run_state_sync(direction: str, files_to_push: Optional[List[str]] = None):
+def _cleanup_files_bg(local_files: List[str], cloud_paths: List[str]):
+    if not local_files and not cloud_paths:
+        return
+
+    async def _run():
+        for lf in set(local_files):
+            try:
+                if os.path.isfile(lf):
+                    os.remove(lf)
+            except Exception:
+                pass
+        for cp in set(cloud_paths):
+            await run_cloud_delete(cp)
+
+    asyncio.create_task(_run())
+
+
+async def run_state_sync(direction: str, files_to_push: Optional[List[str]] = None) -> bool:
     global PULL_OK
     if not HF_TOKEN or HF_TOKEN.startswith("hf_YOUR"):
         PULL_OK = True
-        return
+        return True
 
-    def _sync():
+    def _sync() -> bool:
         global PULL_OK
         fs = get_hf_fs()
         if not fs:
             PULL_OK = True
-            return
+            return direction != "push"
         base_remote = f"hf://buckets/{BUCKET_NAME}"
         state_files = files_to_push or ["db.json", "rules.json"]
 
         if direction == "pull":
             pull_succeeded = False
-            for attempt in range(3):
+            for _ in range(3):
                 try:
                     for sf in ["db.json", "rules.json"]:
                         rf = f"{base_remote}/{sf}"
@@ -296,10 +427,12 @@ async def run_state_sync(direction: str, files_to_push: Optional[List[str]] = No
 
             if pull_succeeded or os.path.exists(DB_FILE):
                 PULL_OK = True
+            return pull_succeeded
 
         elif direction == "push":
             if not PULL_OK:
-                return
+                return False
+            all_ok = True
             for sf in state_files:
                 lf = os.path.join(STORAGE_DIR, sf)
                 rf = f"{base_remote}/{sf}"
@@ -307,13 +440,15 @@ async def run_state_sync(direction: str, files_to_push: Optional[List[str]] = No
                     try:
                         fs.put_file(lf, rf)
                     except Exception:
-                        pass
+                        all_ok = False
+            return all_ok
+        return True
 
     try:
         async with CLOUD_SYNC_LOCK:
-            await asyncio.to_thread(_sync)
+            return await asyncio.to_thread(_sync)
     except Exception:
-        pass
+        return False
 
 
 def strip_json_suffix(path: str) -> str:
@@ -372,6 +507,16 @@ def _is_number(val: Any) -> bool:
 
 def is_server_value(val: Any) -> bool:
     return isinstance(val, dict) and len(val) == 1 and ".sv" in val
+
+
+def _is_ephemeral_path(path_parts: List[str]) -> bool:
+    return bool(EPHEMERAL_ROOTS and path_parts and path_parts[0] in EPHEMERAL_ROOTS)
+
+
+def _persistent_view(data: Dict[str, Any]) -> Dict[str, Any]:
+    if not EPHEMERAL_ROOTS:
+        return data
+    return {k: v for k, v in data.items() if k not in EPHEMERAL_ROOTS}
 
 
 def resolve_server_values(val: Any, existing: Any = None, now_ms: Optional[int] = None) -> Any:
@@ -684,11 +829,7 @@ def _transform_rule_expr(expr: str) -> str:
 
 def load_rules():
     global RULES
-    candidates = [
-        RULES_FILE,
-        "rules.json",
-    ]
-    for path in candidates:
+    for path in (RULES_FILE, "rules.json"):
         if os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as f:
@@ -730,33 +871,51 @@ def _write_db_sync(snapshot_bytes: bytes) -> bool:
         return False
 
 
-async def flush_now():
-    global DB_DIRTY
-    files_to_push = []
+async def flush_local() -> bool:
+    global DB_DIRTY, CLOUD_DIRTY
     snapshot_bytes = None
-
     async with db_lock:
         if DB_DIRTY:
             DB_DIRTY = False
-            snapshot_bytes = dumps_bytes(DATABASE)
+            snapshot_bytes = dumps_bytes(_persistent_view(DATABASE))
 
-    if snapshot_bytes is not None:
-        ok = await asyncio.to_thread(_write_db_sync, snapshot_bytes)
-        if ok:
-            files_to_push.append("db.json")
-        else:
-            async with db_lock:
-                DB_DIRTY = True
+    if snapshot_bytes is None:
+        return True
 
-    if files_to_push:
-        await run_state_sync("push", files_to_push=files_to_push)
+    ok = await asyncio.to_thread(_write_db_sync, snapshot_bytes)
+    if ok:
+        CLOUD_DIRTY = True
+        return True
+    async with db_lock:
+        DB_DIRTY = True
+    return False
+
+
+async def flush_cloud() -> bool:
+    global CLOUD_DIRTY
+    if not CLOUD_DIRTY:
+        return True
+    CLOUD_DIRTY = False
+    ok = await run_state_sync("push", files_to_push=["db.json"])
+    if not ok:
+        CLOUD_DIRTY = True
+    return ok
+
+
+async def flush_now():
+    await flush_local()
+    await flush_cloud()
 
 
 async def state_flusher():
+    last_cloud = time.monotonic()
     while True:
-        await asyncio.sleep(300)
+        await asyncio.sleep(LOCAL_FLUSH_INTERVAL)
         try:
-            await flush_now()
+            await flush_local()
+            if time.monotonic() - last_cloud >= CLOUD_SYNC_INTERVAL:
+                await flush_cloud()
+                last_cloud = time.monotonic()
         except Exception:
             pass
 
@@ -769,20 +928,22 @@ async def _raw_send(ws: WebSocket, text: str) -> bool:
         return False
 
 
+async def _safe_close_ws(ws: WebSocket, code: int = status.WS_1008_POLICY_VIOLATION):
+    try:
+        await ws.close(code=code)
+    except Exception:
+        pass
+
+
 def _drop_ws(ws: WebSocket):
     active_websockets.discard(ws)
-    for p in list(subscriptions.keys()):
-        subs = subscriptions.get(p)
-        if subs is not None:
-            subs.pop(ws, None)
-            if not subs:
-                subscriptions.pop(p, None)
+    sub_remove_ws(ws)
 
 
-async def _send_ws_safe(ws: WebSocket, text: str) -> bool:
+def _send_ws_safe(ws: WebSocket, text: str) -> bool:
     q = ws_queues.get(ws)
     if q is None:
-        return await _raw_send(ws, text)
+        return False
     try:
         q.put_nowait(text)
         return True
@@ -798,7 +959,7 @@ async def _send_ws_safe(ws: WebSocket, text: str) -> bool:
             q.put_nowait(None)
         except Exception:
             pass
-        asyncio.create_task(ws.close(code=status.WS_1008_POLICY_VIOLATION))
+        asyncio.create_task(_safe_close_ws(ws, status.WS_1008_POLICY_VIOLATION))
         return False
 
 
@@ -811,12 +972,181 @@ async def _ws_writer(ws: WebSocket, q: asyncio.Queue):
             if not await _raw_send(ws, text):
                 break
     finally:
-        ws_queues.pop(ws, None)
+        if ws_queues.get(ws) is q:
+            ws_queues.pop(ws, None)
         _drop_ws(ws)
         try:
             await ws.close()
         except Exception:
             pass
+
+
+def _parse_bound(v: Any) -> Any:
+    if v is None:
+        return None
+    if isinstance(v, (int, float, bool)):
+        return v
+    try:
+        return json.loads(v)
+    except Exception:
+        return str(v).strip('"\'')
+
+
+def _firebase_sort_key(val: Any) -> tuple:
+    if val is None:
+        return (0, 0)
+    if isinstance(val, bool):
+        return (1, 1 if val else 0)
+    if isinstance(val, (int, float)):
+        return (2, float(val))
+    if isinstance(val, str):
+        return (3, val)
+    return (4, dumps_str(val))
+
+
+def _extract_sort_val(k: str, v: Any, ob: str) -> Any:
+    if ob == "$key":
+        return k
+    if ob == "$value":
+        return v
+    if isinstance(v, dict):
+        return v.get(ob)
+    return None
+
+
+def _get_sorted_list_locked(path_key: str, data: dict, ob: str, use_cache: bool) -> List[tuple]:
+    if use_cache:
+        bucket = INDEX_CACHE.get(path_key)
+        if bucket is not None and ob in bucket:
+            return bucket[ob]
+
+    temp_list = [(_extract_sort_val(k, v, ob), k, v) for k, v in data.items()]
+    temp_list.sort(key=lambda x: (_firebase_sort_key(x[0]), str(x[1])))
+
+    if use_cache:
+        if path_key not in INDEX_CACHE and len(INDEX_CACHE) >= MAX_INDEX_CACHE:
+            INDEX_CACHE.pop(next(iter(INDEX_CACHE)), None)
+        INDEX_CACHE.setdefault(path_key, {})[ob] = temp_list
+
+    return temp_list
+
+
+def _apply_query_from_sorted(sorted_data: List[tuple], q: Dict[str, Any]) -> List[Tuple[str, Any]]:
+    try:
+        lf = int(q.get("limitToFirst") or 0)
+        ll = int(q.get("limitToLast") or 0)
+    except Exception:
+        lf, ll = 0, 0
+
+    st_val = _parse_bound(q.get("startAt"))
+    ed_val = _parse_bound(q.get("endAt"))
+    eq_val = _parse_bound(q.get("equalTo"))
+
+    st_key = _firebase_sort_key(st_val) if st_val is not None else None
+    ed_key = _firebase_sort_key(ed_val) if ed_val is not None else None
+
+    filtered: List[Tuple[str, Any]] = []
+    for item_val, k, v in sorted_data:
+        if eq_val is not None and not _values_equal(item_val, eq_val):
+            continue
+        if st_key is not None and _firebase_sort_key(item_val) < st_key:
+            continue
+        if ed_key is not None and _firebase_sort_key(item_val) > ed_key:
+            continue
+        filtered.append((k, v))
+
+    if lf > 0:
+        filtered = filtered[:lf]
+    elif ll > 0:
+        filtered = filtered[-ll:]
+
+    return filtered
+
+
+def _limit_snapshot_locked(data: Any, q: Optional[Dict[str, Any]], path_key: str = "", use_cache: bool = False) -> Any:
+    if not isinstance(data, dict) or not isinstance(q, dict) or not q:
+        return data
+
+    try:
+        lf = int(q.get("limitToFirst") or 0)
+        ll = int(q.get("limitToLast") or 0)
+    except Exception:
+        lf, ll = 0, 0
+
+    ob = str(q.get("orderBy") or "$key").strip('"\'')
+    st_val = _parse_bound(q.get("startAt"))
+    ed_val = _parse_bound(q.get("endAt"))
+    eq_val = _parse_bound(q.get("equalTo"))
+
+    if lf <= 0 and ll <= 0 and st_val is None and ed_val is None and eq_val is None:
+        return data
+
+    if ob == "$key" and st_val is None and ed_val is None and eq_val is None:
+        if ll > 0 and lf <= 0:
+            keys = heapq.nlargest(ll, data.keys())
+            return {k: data[k] for k in sorted(keys)}
+        if lf > 0 and ll <= 0:
+            keys = heapq.nsmallest(lf, data.keys())
+            return {k: data[k] for k in sorted(keys)}
+
+    sorted_data = _get_sorted_list_locked(path_key, data, ob, use_cache=use_cache)
+    return dict(_apply_query_from_sorted(sorted_data, q))
+
+
+def _filtered_keys_locked(path_key: str, data: dict, q: Dict[str, Any]) -> set:
+    try:
+        lf = int(q.get("limitToFirst") or 0)
+        ll = int(q.get("limitToLast") or 0)
+    except Exception:
+        lf, ll = 0, 0
+
+    ob = str(q.get("orderBy") or "$key").strip('"\'')
+    st_val = _parse_bound(q.get("startAt"))
+    ed_val = _parse_bound(q.get("endAt"))
+    eq_val = _parse_bound(q.get("equalTo"))
+
+    if lf <= 0 and ll <= 0 and st_val is None and ed_val is None and eq_val is None:
+        return set(data.keys())
+
+    if ob == "$key" and st_val is None and ed_val is None and eq_val is None:
+        if ll > 0 and lf <= 0:
+            return set(heapq.nlargest(ll, data.keys()))
+        if lf > 0 and ll <= 0:
+            return set(heapq.nsmallest(lf, data.keys()))
+
+    sorted_data = _get_sorted_list_locked(path_key, data, ob, use_cache=True)
+    return {k for k, _ in _apply_query_from_sorted(sorted_data, q)}
+
+
+async def _get_filtered_keys(
+    sub_path: str,
+    sub_parts: List[str],
+    q_spec: Dict[str, Any],
+    query_cache: Dict[tuple, set],
+) -> set:
+    q_key = (sub_path, tuple(sorted((k, str(v)) for k, v in q_spec.items())))
+    if q_key in query_cache:
+        return query_cache[q_key]
+    async with db_lock:
+        raw_parent = get_nested(DATABASE, sub_parts) if sub_parts else DATABASE
+        if isinstance(raw_parent, dict):
+            keys = _filtered_keys_locked(sub_path, raw_parent, q_spec)
+        else:
+            keys = set()
+    query_cache[q_key] = keys
+    return keys
+
+
+def _filter_patch_by_keys(patch_data: Dict[str, Any], allowed_keys: set) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in patch_data.items():
+        k_clean = str(k).strip("/")
+        if not k_clean:
+            continue
+        top_key = k_clean.split("/", 1)[0]
+        if v is None or top_key in allowed_keys:
+            out[k] = v
+    return out
 
 
 async def broadcaster_worker():
@@ -826,9 +1156,12 @@ async def broadcaster_worker():
         if item is None:
             break
         clean_target, value, event_type, ts = item
-        target_parts = [p for p in clean_target.split("/") if p] if clean_target else []
+        if not has_any_subscribers():
+            continue
 
+        target_parts = [p for p in clean_target.split("/") if p] if clean_target else []
         payload_cache: Dict[tuple, str] = {}
+        query_cache: Dict[tuple, set] = {}
 
         def get_serialized(rel_path: str, evt: str, data_val: Any) -> str:
             cache_key = (rel_path, evt, id(data_val))
@@ -838,105 +1171,156 @@ async def broadcaster_worker():
                 )
             return payload_cache[cache_key]
 
-        query_cache: Dict[tuple, set] = {}
+        async def deliver_child(sub_path: str, sub_parts: List[str], rel_path: str, sock_items: list):
+            child_key = rel_path.split("/", 1)[0]
+            for ws, q_spec in sock_items:
+                if q_spec and event_type != "delete":
+                    allowed_keys = await _get_filtered_keys(sub_path, sub_parts, q_spec, query_cache)
+                    if child_key not in allowed_keys:
+                        continue
+                _send_ws_safe(ws, get_serialized(rel_path, event_type, value))
 
-        for sub_path, sock_map in list(subscriptions.items()):
-            if not sock_map:
-                subscriptions.pop(sub_path, None)
-                continue
-
-            sub_parts = [p for p in sub_path.split("/") if p] if sub_path else []
-
-            is_exact = clean_target == sub_path
-            is_root_sub = sub_path == ""
-            is_child_target = clean_target.startswith(sub_path + "/")
-            is_ancestor_target = sub_path.startswith(clean_target + "/") or clean_target == ""
-
-            if not (is_exact or is_root_sub or is_child_target or is_ancestor_target):
-                continue
-
-            for ws, q_spec in list(sock_map.items()):
-                if is_exact or is_root_sub:
-                    rel_path = clean_target if is_root_sub else ""
-                    if q_spec and isinstance(value, dict):
-                        filtered_val = limit_snapshot(value, q_spec)
-                        payload_str = dumps_str(
-                            {"path": rel_path, "event": event_type, "data": filtered_val, "serverTime": ts}
+        async def deliver_exact(sub_path: str, sub_parts: List[str], sock_items: list):
+            for ws, q_spec in sock_items:
+                if q_spec and isinstance(value, dict):
+                    if event_type == "patch":
+                        allowed_keys = await _get_filtered_keys(sub_path, sub_parts, q_spec, query_cache)
+                        filtered_patch = _filter_patch_by_keys(value, allowed_keys)
+                        if not filtered_patch:
+                            continue
+                        _send_ws_safe(
+                            ws,
+                            dumps_str({"path": "", "event": "patch", "data": filtered_patch, "serverTime": ts}),
                         )
                     else:
-                        payload_str = get_serialized(rel_path, event_type, value)
-                    await _send_ws_safe(ws, payload_str)
-
-                elif is_child_target:
-                    rel_path = clean_target[len(sub_path) + 1 :]
-                    child_key = rel_path.split("/")[0]
-
-                    if q_spec and event_type != "delete":
                         async with db_lock:
-                            raw_parent = get_nested(DATABASE, sub_parts) if sub_parts else DATABASE
-                            parent_copy = dict(raw_parent) if isinstance(raw_parent, dict) else None
+                            filtered_val = _limit_snapshot_locked(value, q_spec, sub_path, use_cache=False)
+                        _send_ws_safe(
+                            ws,
+                            dumps_str({"path": "", "event": event_type, "data": filtered_val, "serverTime": ts}),
+                        )
+                else:
+                    _send_ws_safe(ws, get_serialized("", event_type, value))
 
-                        if parent_copy:
-                            q_key = (sub_path, tuple(sorted((k, str(v)) for k, v in q_spec.items())))
-                            if q_key not in query_cache:
-                                query_cache[q_key] = set(limit_snapshot(parent_copy, q_spec).keys())
-                            if child_key not in query_cache[q_key]:
+        async def deliver_descendant(sub_parts: List[str], sock_items: list):
+            sub_path = "/".join(sub_parts)
+            rel_parts = sub_parts[len(target_parts) :]
+            rel_sub_prefix = "/".join(rel_parts)
+
+            if event_type == "patch" and isinstance(value, dict):
+                matching_patch: Optional[Dict[str, Any]] = {}
+                sub_touched = False
+                for k, v in value.items():
+                    k_clean = str(k).strip("/")
+                    if not k_clean:
+                        continue
+                    if k_clean == rel_sub_prefix:
+                        sub_touched = True
+                        matching_patch = None
+                        break
+                    elif k_clean.startswith(rel_sub_prefix + "/"):
+                        sub_touched = True
+                        if matching_patch is not None:
+                            matching_patch[k_clean[len(rel_sub_prefix) + 1 :]] = v
+                    elif rel_sub_prefix.startswith(k_clean + "/"):
+                        sub_touched = True
+                        matching_patch = None
+                        break
+
+                if not sub_touched:
+                    return
+
+                if matching_patch is not None and matching_patch:
+                    for ws, q_spec in sock_items:
+                        if q_spec:
+                            allowed_keys = await _get_filtered_keys(sub_path, sub_parts, q_spec, query_cache)
+                            fp = _filter_patch_by_keys(matching_patch, allowed_keys)
+                            if not fp:
                                 continue
-                        else:
-                            continue
-
-                    payload_str = get_serialized(rel_path, event_type, value)
-                    await _send_ws_safe(ws, payload_str)
-
-                elif is_ancestor_target:
-                    rel_parts = sub_parts[len(target_parts) :]
-                    rel_sub_prefix = "/".join(rel_parts)
-
-                    if event_type == "patch" and isinstance(value, dict):
-                        matching_patch = {}
-                        sub_touched = False
-                        for k, v in value.items():
-                            k_clean = str(k).strip("/")
-                            if k_clean == rel_sub_prefix:
-                                sub_touched = True
-                                matching_patch = None
-                                break
-                            elif k_clean.startswith(rel_sub_prefix + "/"):
-                                sub_touched = True
-                                matching_patch[k_clean[len(rel_sub_prefix) + 1 :]] = v
-                            elif rel_sub_prefix.startswith(k_clean + "/"):
-                                sub_touched = True
-                                matching_patch = None
-                                break
-
-                        if not sub_touched:
-                            continue
-
-                        if matching_patch is not None and len(matching_patch) > 0:
-                            payload_str = dumps_str(
-                                {"path": "", "event": "patch", "data": matching_patch, "serverTime": ts}
+                            _send_ws_safe(
+                                ws,
+                                dumps_str({"path": "", "event": "patch", "data": fp, "serverTime": ts}),
                             )
                         else:
-                            async with db_lock:
-                                raw_sub = get_nested(DATABASE, sub_parts)
-                                sub_copy = dict(raw_sub) if isinstance(raw_sub, dict) else raw_sub
-
-                            if q_spec and isinstance(sub_copy, dict):
-                                sub_copy = limit_snapshot(sub_copy, q_spec)
-                            payload_str = dumps_str(
-                                {"path": "", "event": "put" if sub_copy is not None else "delete", "data": sub_copy, "serverTime": ts}
+                            _send_ws_safe(
+                                ws,
+                                dumps_str({"path": "", "event": "patch", "data": matching_patch, "serverTime": ts}),
                             )
-                    elif isinstance(value, dict):
-                        sub_data = get_nested(value, rel_parts)
-                        if q_spec and isinstance(sub_data, dict):
-                            sub_data = limit_snapshot(sub_data, q_spec)
-                        payload_str = dumps_str(
-                            {"path": "", "event": "put" if sub_data is not None else "delete", "data": sub_data, "serverTime": ts}
+                else:
+                    async with db_lock:
+                        raw_sub = get_nested(DATABASE, sub_parts)
+                        sub_base = raw_sub
+                        no_q_payload = dumps_str(
+                            {"path": "", "event": "put" if sub_base is not None else "delete", "data": sub_base, "serverTime": ts}
+                        ) if any(q is None for _, q in sock_items) else None
+                        q_payloads = {}
+                        for ws, q_spec in sock_items:
+                            if q_spec is not None and isinstance(sub_base, dict):
+                                qk = tuple(sorted((k, str(v)) for k, v in q_spec.items()))
+                                if qk not in q_payloads:
+                                    fv = _limit_snapshot_locked(sub_base, q_spec, sub_path, use_cache=True)
+                                    q_payloads[qk] = dumps_str(
+                                        {"path": "", "event": "put", "data": fv, "serverTime": ts}
+                                    )
+                    for ws, q_spec in sock_items:
+                        if q_spec is not None and isinstance(sub_base, dict):
+                            qk = tuple(sorted((k, str(v)) for k, v in q_spec.items()))
+                            _send_ws_safe(ws, q_payloads[qk])
+                        else:
+                            _send_ws_safe(ws, no_q_payload)
+            elif isinstance(value, dict):
+                sub_data = get_nested(value, rel_parts)
+                for ws, q_spec in sock_items:
+                    if q_spec and isinstance(sub_data, dict):
+                        async with db_lock:
+                            fv = _limit_snapshot_locked(sub_data, q_spec, sub_path, use_cache=False)
+                        _send_ws_safe(
+                            ws,
+                            dumps_str({"path": "", "event": "put", "data": fv, "serverTime": ts}),
                         )
                     else:
-                        payload_str = get_serialized("", "delete", None)
+                        _send_ws_safe(
+                            ws,
+                            dumps_str(
+                                {"path": "", "event": "put" if sub_data is not None else "delete", "data": sub_data, "serverTime": ts}
+                            ),
+                        )
+            else:
+                del_payload = get_serialized("", "delete", None)
+                for ws, _ in sock_items:
+                    _send_ws_safe(ws, del_payload)
 
-                    await _send_ws_safe(ws, payload_str)
+        node = SUB_ROOT
+        if not target_parts:
+            if node.subs:
+                await deliver_exact("", [], list(node.subs.items()))
+        else:
+            if node.subs:
+                await deliver_child("", [], clean_target, list(node.subs.items()))
+            for i, part in enumerate(target_parts):
+                node = node.children.get(part)
+                if node is None:
+                    break
+                if node.subs:
+                    sub_parts = target_parts[: i + 1]
+                    sub_path = "/".join(sub_parts)
+                    if i < len(target_parts) - 1:
+                        rel_path = "/".join(target_parts[i + 1 :])
+                        await deliver_child(sub_path, sub_parts, rel_path, list(node.subs.items()))
+                    else:
+                        await deliver_exact(sub_path, sub_parts, list(node.subs.items()))
+
+        if node is not None and node.children:
+            stack: List[Tuple[List[str], _SubNode]] = [
+                (target_parts + [k], child) for k, child in list(node.children.items())
+            ]
+            while stack:
+                d_parts, d_node = stack.pop()
+                if d_node.subs:
+                    await deliver_descendant(d_parts, list(d_node.subs.items()))
+                if d_node.children:
+                    for ck, cnode in list(d_node.children.items()):
+                        stack.append((d_parts + [ck], cnode))
 
 
 @asynccontextmanager
@@ -979,9 +1363,15 @@ app.add_middleware(
 )
 
 
-async def save_db():
+async def save_db(affected_paths: Optional[List[List[str]]] = None):
     global DB_DIRTY
-    DB_DIRTY = True
+    if not affected_paths or not EPHEMERAL_ROOTS:
+        DB_DIRTY = True
+        return
+    for p in affected_paths:
+        if not _is_ephemeral_path(p):
+            DB_DIRTY = True
+            return
 
 
 def _write_rules_sync():
@@ -1011,36 +1401,38 @@ def delete_nested(data: dict, path_parts: List[str]) -> bool:
     return deleted
 
 
-def set_nested(data: dict, path_parts: List[str], value: Any):
-    cleaned = normalize_firebase_data(value)
+def set_nested_clean(data: dict, path_parts: List[str], cleaned: Any):
     if not path_parts:
         data.clear()
         if isinstance(cleaned, dict):
-            data.update(copy.deepcopy(cleaned))
+            data.update(cleaned)
         elif cleaned is not None:
-            data["data"] = copy.deepcopy(cleaned)
+            data["data"] = cleaned
         return
     if cleaned is None:
         delete_nested(data, path_parts)
         return
     current = data
     for part in path_parts[:-1]:
-        if part not in current or not isinstance(current[part], dict):
-            current[part] = {}
-        current = current[part]
-    current[path_parts[-1]] = copy.deepcopy(cleaned)
+        nxt = current.get(part)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            current[part] = nxt
+        current = nxt
+    current[path_parts[-1]] = cleaned
 
 
 def invalidate_cache(path_parts: List[str]):
+    if not INDEX_CACHE:
+        return
     path = "/".join(path_parts)
     if not path:
         INDEX_CACHE.clear()
         return
-    keys_to_del = [k for k in INDEX_CACHE if k == path or k.startswith(path + "/") or path.startswith(k + "/")]
+    prefix = path + "/"
+    keys_to_del = [k for k in INDEX_CACHE if k == path or k.startswith(prefix) or path.startswith(k + "/")]
     for k in keys_to_del:
         del INDEX_CACHE[k]
-    if len(INDEX_CACHE) > 50:
-        INDEX_CACHE.clear()
 
 
 def find_file_record_paths(node: Any, clean_name: str, current_path: Optional[List[str]] = None) -> List[List[str]]:
@@ -1059,8 +1451,7 @@ def find_file_record_paths(node: Any, clean_name: str, current_path: Optional[Li
     return matched_paths
 
 
-def remove_associated_files(node: Any) -> List[str]:
-    deleted_paths = []
+def collect_associated_files(node: Any, local_out: List[str], cloud_out: List[str]):
     if isinstance(node, dict):
         if (
             "filename" in node
@@ -1071,34 +1462,26 @@ def remove_associated_files(node: Any) -> List[str]:
             and "timestamp" in node
         ):
             fname = os.path.basename(node["filename"])
-            fpath = os.path.join(UPLOADS_DIR, fname)
-            if os.path.isfile(fpath):
-                try:
-                    os.remove(fpath)
-                except Exception:
-                    pass
-            deleted_paths.append(f"uploads/{fname}")
+            local_out.append(os.path.join(UPLOADS_DIR, fname))
+            cloud_out.append(f"uploads/{fname}")
         for val in node.values():
-            deleted_paths.extend(remove_associated_files(val))
+            collect_associated_files(val, local_out, cloud_out)
     elif isinstance(node, list):
         for item in node:
-            deleted_paths.extend(remove_associated_files(item))
-    return deleted_paths
+            collect_associated_files(item, local_out, cloud_out)
 
 
-def _build_post_write_root(path_parts: List[str], new_payload: Any, is_patch: bool = False) -> Any:
+def _build_post_write_root(path_parts: List[str], cleaned_payload: Any, is_patch: bool = False) -> Any:
     virtual: Any = DATABASE
-    if is_patch and isinstance(new_payload, dict):
-        for rel_key, val in new_payload.items():
+    if is_patch and isinstance(cleaned_payload, dict):
+        for rel_key, val in cleaned_payload.items():
             rel_parts = [p for p in str(rel_key).strip("/").split("/") if p]
             full_parts = path_parts + rel_parts
             if not full_parts:
                 continue
-            cleaned_val = normalize_firebase_data(val)
-            virtual = _with_set(virtual, full_parts, cleaned_val) or {}
+            virtual = _with_set(virtual, full_parts, val) or {}
         return virtual
 
-    cleaned_payload = normalize_firebase_data(new_payload)
     if not path_parts:
         if isinstance(cleaned_payload, dict):
             return cleaned_payload
@@ -1132,13 +1515,11 @@ def eval_firebase_expr(
     }
     for k, v in wildcards.items():
         names[k] = v
-        clean_k = k.lstrip("$")
-        names[clean_k] = v
+        names[k.lstrip("$")] = v
     safe_functions = {"len": len, "int": int, "float": float, "str": str, "bool": bool}
     try:
         evaluator = SafeRuleEval(names=names, functions=safe_functions)
-        res = evaluator.eval(transformed)
-        return bool(res)
+        return bool(evaluator.eval(transformed))
     except Exception:
         return False
 
@@ -1146,20 +1527,17 @@ def eval_firebase_expr(
 def check_read_permission(path_parts: List[str], auth: Optional[AuthContext] = None) -> bool:
     current_rule = RULES.get("rules", {})
     wildcards: Dict[str, str] = {}
-    data_val = DATABASE
     root_val = DATABASE
     if ".read" in current_rule:
-        if eval_firebase_expr(current_rule[".read"], data_val, None, wildcards, auth, root_val, root_val, []):
+        if eval_firebase_expr(current_rule[".read"], root_val, None, wildcards, auth, root_val, root_val, []):
             return True
     for i, part in enumerate(path_parts):
         if not isinstance(current_rule, dict):
             break
         current_sub_path = path_parts[: i + 1]
         data_val = get_nested(DATABASE, current_sub_path)
-        matched_key = None
-        if part in current_rule:
-            matched_key = part
-        else:
+        matched_key = part if part in current_rule else None
+        if matched_key is None:
             for k in current_rule.keys():
                 if k.startswith("$"):
                     matched_key = k
@@ -1179,21 +1557,19 @@ def check_read_permission(path_parts: List[str], auth: Optional[AuthContext] = N
 
 def check_write_permission(
     path_parts: List[str],
-    new_payload: Any,
+    cleaned_payload: Any,
     auth: Optional[AuthContext] = None,
     is_patch: bool = False,
     new_root_val: Any = None,
 ) -> bool:
     current_rule = RULES.get("rules", {})
     wildcards: Dict[str, str] = {}
-    existing_val = get_nested(DATABASE, path_parts) if path_parts else DATABASE
     root_val = DATABASE
     if new_root_val is None:
-        new_root_val = _build_post_write_root(path_parts, new_payload, is_patch=is_patch)
-    target_new_root = get_nested(new_root_val, path_parts) if path_parts else (new_root_val or None)
+        new_root_val = _build_post_write_root(path_parts, cleaned_payload, is_patch=is_patch)
     if ".write" in current_rule:
         if eval_firebase_expr(
-            current_rule[".write"], existing_val, target_new_root, wildcards, auth, root_val, new_root_val, path_parts
+            current_rule[".write"], root_val, new_root_val, wildcards, auth, root_val, new_root_val, []
         ):
             return True
     for i, part in enumerate(path_parts):
@@ -1201,10 +1577,8 @@ def check_write_permission(
             break
         current_sub_path = path_parts[: i + 1]
         data_val = get_nested(DATABASE, current_sub_path)
-        matched_key = None
-        if part in current_rule:
-            matched_key = part
-        else:
+        matched_key = part if part in current_rule else None
+        if matched_key is None:
             for k in current_rule.keys():
                 if k.startswith("$"):
                     matched_key = k
@@ -1230,6 +1604,34 @@ def check_write_permission(
     return False
 
 
+def _can_pre_reject_upload(path_parts: List[str], auth: Optional[AuthContext]) -> bool:
+    current_rule = RULES.get("rules", {})
+    exprs: List[Any] = []
+    if ".write" in current_rule:
+        exprs.append(current_rule[".write"])
+    for part in path_parts:
+        if not isinstance(current_rule, dict):
+            break
+        matched_key = part if part in current_rule else None
+        if matched_key is None:
+            for k in current_rule.keys():
+                if k.startswith("$"):
+                    matched_key = k
+                    break
+        if matched_key:
+            current_rule = current_rule[matched_key]
+            if isinstance(current_rule, dict) and ".write" in current_rule:
+                exprs.append(current_rule[".write"])
+        else:
+            break
+    if not exprs:
+        return True
+    for e in exprs:
+        if isinstance(e, str) and "newData" in e:
+            return False
+    return not check_write_permission(path_parts, None, auth, is_patch=False)
+
+
 def validate_rules_recursively(
     rule_node: Any,
     data_node: Any,
@@ -1250,11 +1652,9 @@ def validate_rules_recursively(
             return False
     if isinstance(data_node, dict):
         for k, v in data_node.items():
-            matched_rule = None
+            matched_rule = rule_node.get(k)
             next_wildcards = dict(wildcards)
-            if k in rule_node:
-                matched_rule = rule_node[k]
-            else:
+            if matched_rule is None:
                 for rk in rule_node.keys():
                     if rk.startswith("$"):
                         matched_rule = rule_node[rk]
@@ -1271,7 +1671,7 @@ def validate_rules_recursively(
 
 def check_validation(
     path_parts: List[str],
-    new_payload: Any,
+    cleaned_payload: Any,
     auth: Optional[AuthContext] = None,
     is_patch: bool = False,
     new_root_val: Any = None,
@@ -1282,7 +1682,7 @@ def check_validation(
 
     root_val = DATABASE
     if new_root_val is None:
-        new_root_val = _build_post_write_root(path_parts, new_payload, is_patch=is_patch)
+        new_root_val = _build_post_write_root(path_parts, cleaned_payload, is_patch=is_patch)
 
     wildcards: Dict[str, str] = {}
     current_rule = rules_root
@@ -1303,24 +1703,18 @@ def check_validation(
     for i, part in enumerate(path_parts):
         if not isinstance(current_rule, dict):
             break
-
-        matched_key = None
-        if part in current_rule:
-            matched_key = part
-        else:
+        matched_key = part if part in current_rule else None
+        if matched_key is None:
             for k in current_rule.keys():
                 if k.startswith("$"):
                     matched_key = k
                     wildcards[k] = part
                     break
-
         if not matched_key:
             return True
-
         current_rule = current_rule[matched_key]
         if not isinstance(current_rule, dict):
             return True
-
         if i < len(path_parts) - 1:
             current_sub_path = path_parts[: i + 1]
             ancestor_new = get_nested(new_root_val, current_sub_path)
@@ -1366,97 +1760,8 @@ def get_index_configuration(path_parts: List[str]) -> Any:
     return None
 
 
-def _firebase_sort_key(val: Any) -> tuple:
-    if val is None:
-        return (0, 0)
-    if isinstance(val, bool):
-        return (1, 1 if val else 0)
-    if isinstance(val, (int, float)):
-        return (2, float(val))
-    if isinstance(val, str):
-        return (3, val)
-    return (4, dumps_str(val))
-
-
-def limit_snapshot(data: Any, q: Optional[Dict[str, Any]]) -> Any:
-    if not isinstance(data, dict) or not isinstance(q, dict) or not q:
-        return data
-
-    try:
-        lf = int(q.get("limitToFirst") or 0)
-        ll = int(q.get("limitToLast") or 0)
-    except Exception:
-        lf, ll = 0, 0
-
-    ob = str(q.get("orderBy") or "$key").strip('"\'')
-
-    def parse_bound(v):
-        if v is None:
-            return None
-        if isinstance(v, (int, float, bool)):
-            return v
-        try:
-            return json.loads(v)
-        except Exception:
-            return str(v).strip('"\'')
-
-    st_val = parse_bound(q.get("startAt"))
-    ed_val = parse_bound(q.get("endAt"))
-    eq_val = parse_bound(q.get("equalTo"))
-
-    if lf <= 0 and ll <= 0 and st_val is None and ed_val is None and eq_val is None:
-        return data
-
-    if ll > 0 and lf <= 0 and ob == "$key" and st_val is None and ed_val is None and eq_val is None:
-        keys = heapq.nlargest(ll, data.keys())
-        return {k: data[k] for k in sorted(keys)}
-
-    def kf(kv):
-        k, v = kv
-        if ob == "$key":
-            item = k
-        elif ob == "$value":
-            item = v
-        elif isinstance(v, dict):
-            item = v.get(ob)
-        else:
-            item = None
-        return (_firebase_sort_key(item), str(k))
-
-    items = sorted(data.items(), key=kf)
-
-    st_key = _firebase_sort_key(st_val) if st_val is not None else None
-    ed_key = _firebase_sort_key(ed_val) if ed_val is not None else None
-
-    filtered = []
-    for k, v in items:
-        if ob == "$key":
-            item_val = k
-        elif ob == "$value":
-            item_val = v
-        elif isinstance(v, dict):
-            item_val = v.get(ob)
-        else:
-            item_val = None
-
-        if eq_val is not None and item_val != eq_val:
-            continue
-        if st_key is not None and _firebase_sort_key(item_val) < st_key:
-            continue
-        if ed_key is not None and _firebase_sort_key(item_val) > ed_key:
-            continue
-        filtered.append((k, v))
-
-    if lf > 0:
-        filtered = filtered[:lf]
-    elif ll > 0:
-        filtered = filtered[-ll:]
-
-    return dict(filtered)
-
-
 async def broadcast(path: str, value: Any, event_type: str = "put"):
-    if broadcast_queue is not None:
+    if broadcast_queue is not None and has_any_subscribers():
         item = (path.strip("/"), value, event_type, server_now_ms())
         try:
             broadcast_queue.put_nowait(item)
@@ -1464,59 +1769,106 @@ async def broadcast(path: str, value: Any, event_type: str = "put"):
             await broadcast_queue.put(item)
 
 
-async def execute_disconnect_ops(ops_map: Dict[str, tuple], auth: Optional[AuthContext]):
-    if not ops_map:
-        return
-    broadcasts = []
-    del_paths = []
-    db_changed = False
+async def apply_mutation(
+    action: str,
+    path_parts: List[str],
+    payload: Any = None,
+    auth: Optional[AuthContext] = None,
+    if_match: Optional[str] = None,
+    include_etag: bool = False,
+    emit_broadcast: bool = True,
+) -> Dict[str, Any]:
+    local_files: List[str] = []
+    cloud_files: List[str] = []
+    broadcast_args: Optional[Tuple[str, Any, str]] = None
+    result: Dict[str, Any] = {"ok": True, "changed": False, "path": "/".join(path_parts)}
 
     async with db_lock:
         now_ms = server_now_ms()
-        for target_clean, (action, payload) in ops_map.items():
-            path_parts = [p for p in target_clean.strip("/").split("/") if p]
-            if action == "put":
-                current_data = get_nested(DATABASE, path_parts) if path_parts else DATABASE
-                resolved = resolve_server_values(payload, current_data, now_ms)
-                cleaned = normalize_firebase_data(resolved)
-                if current_data == cleaned:
-                    continue
+        if action == "push":
+            push_id = generate_push_id()
+            target_parts = path_parts + [push_id]
+            clean_t = "/".join(target_parts)
+            cleaned = normalize_firebase_data(resolve_server_values(payload, None, now_ms))
+            new_root = _build_post_write_root(target_parts, cleaned, is_patch=False)
+            if not check_write_permission(target_parts, cleaned, auth, is_patch=False, new_root_val=new_root):
+                return {"ok": False, "status_code": status.HTTP_403_FORBIDDEN, "error": "Permission denied"}
+            if not check_validation(target_parts, cleaned, auth, is_patch=False, new_root_val=new_root):
+                return {"ok": False, "status_code": status.HTTP_403_FORBIDDEN, "error": "Validation failed"}
+            result["name"] = push_id
+            result["path"] = clean_t
+            if cleaned is not None:
+                set_nested_clean(DATABASE, target_parts, cleaned)
+                invalidate_cache(target_parts)
+                await save_db([target_parts])
+                result["changed"] = True
+                result["data"] = cleaned
+                if emit_broadcast and has_any_subscribers():
+                    broadcast_args = (clean_t, fast_clone(cleaned), "put")
+
+        elif action == "put":
+            clean_t = "/".join(path_parts)
+            current_data = get_nested(DATABASE, path_parts) if path_parts else DATABASE
+            if if_match and generate_etag(current_data) != if_match:
+                return {"ok": False, "status_code": 412, "error": "Precondition Failed (ETag mismatch)"}
+            cleaned = normalize_firebase_data(resolve_server_values(payload, current_data, now_ms))
+            if _values_equal(current_data, cleaned):
+                result["data"] = cleaned
+                if include_etag:
+                    result["etag"] = generate_etag(cleaned)
+            else:
                 new_root = _build_post_write_root(path_parts, cleaned, is_patch=False)
                 if not check_write_permission(path_parts, cleaned, auth, is_patch=False, new_root_val=new_root):
-                    continue
+                    return {"ok": False, "status_code": status.HTTP_403_FORBIDDEN, "error": "Permission denied"}
                 if not check_validation(path_parts, cleaned, auth, is_patch=False, new_root_val=new_root):
-                    continue
+                    return {"ok": False, "status_code": status.HTTP_403_FORBIDDEN, "error": "Validation failed"}
                 if cleaned is None:
                     if not path_parts:
-                        del_paths.extend(remove_associated_files(DATABASE))
+                        collect_associated_files(DATABASE, local_files, cloud_files)
                         DATABASE.clear()
                     else:
                         if current_data is not None:
-                            del_paths.extend(remove_associated_files(current_data))
+                            collect_associated_files(current_data, local_files, cloud_files)
                         delete_nested(DATABASE, path_parts)
                 else:
-                    set_nested(DATABASE, path_parts, cleaned)
+                    set_nested_clean(DATABASE, path_parts, cleaned)
                 invalidate_cache(path_parts)
-                db_changed = True
-                broadcasts.append((target_clean, cleaned, "delete" if cleaned is None else "put"))
+                await save_db([path_parts])
+                result["changed"] = True
+                result["data"] = cleaned
+                if include_etag:
+                    result["etag"] = generate_etag(cleaned)
+                if emit_broadcast and has_any_subscribers():
+                    broadcast_args = (clean_t, fast_clone(cleaned), "delete" if cleaned is None else "put")
 
-            elif action == "patch" and isinstance(payload, dict):
-                normalized_patch: Dict[str, Any] = {}
-                for k, v in payload.items():
-                    rel_parts = [p for p in str(k).strip("/").split("/") if p]
-                    existing = get_nested(DATABASE, path_parts + rel_parts)
-                    val = normalize_firebase_data(resolve_server_values(v, existing, now_ms))
-                    if existing != val:
-                        normalized_patch[_clean_str(str(k))] = val
-
-                if not normalized_patch:
+        elif action == "patch":
+            if not isinstance(payload, dict):
+                return {"ok": False, "status_code": status.HTTP_400_BAD_REQUEST, "error": "Data must be a dictionary"}
+            clean_t = "/".join(path_parts)
+            current_data = get_nested(DATABASE, path_parts) if path_parts else DATABASE
+            if if_match and generate_etag(current_data) != if_match:
+                return {"ok": False, "status_code": 412, "error": "Precondition Failed (ETag mismatch)"}
+            normalized_patch: Dict[str, Any] = {}
+            affected_paths: List[List[str]] = []
+            for k, v in payload.items():
+                rel_parts = [p for p in str(k).strip("/").split("/") if p]
+                t_parts = path_parts + rel_parts
+                if not t_parts:
                     continue
-
+                existing = get_nested(DATABASE, t_parts)
+                val = normalize_firebase_data(resolve_server_values(v, existing, now_ms))
+                if not _values_equal(existing, val):
+                    clean_k = _clean_str(str(k))
+                    normalized_patch[clean_k] = val
+                    affected_paths.append(t_parts)
+            if not normalized_patch:
+                result["data"] = {}
+            else:
                 new_root = _build_post_write_root(path_parts, normalized_patch, is_patch=True)
                 if not check_write_permission(path_parts, normalized_patch, auth, is_patch=True, new_root_val=new_root):
-                    continue
+                    return {"ok": False, "status_code": status.HTTP_403_FORBIDDEN, "error": "Permission denied"}
                 if not check_validation(path_parts, normalized_patch, auth, is_patch=True, new_root_val=new_root):
-                    continue
+                    return {"ok": False, "status_code": status.HTTP_403_FORBIDDEN, "error": "Validation failed"}
                 for rel_key, val in normalized_patch.items():
                     rel_parts = [p for p in str(rel_key).strip("/").split("/") if p]
                     t_parts = path_parts + rel_parts
@@ -1525,45 +1877,55 @@ async def execute_disconnect_ops(ops_map: Dict[str, tuple], auth: Optional[AuthC
                     if val is None:
                         target = get_nested(DATABASE, t_parts)
                         if target is not None:
-                            del_paths.extend(remove_associated_files(target))
+                            collect_associated_files(target, local_files, cloud_files)
                         delete_nested(DATABASE, t_parts)
                     else:
-                        set_nested(DATABASE, t_parts, val)
+                        set_nested_clean(DATABASE, t_parts, val)
                     invalidate_cache(t_parts)
                 invalidate_cache(path_parts)
-                db_changed = True
-                broadcasts.append((target_clean, normalized_patch, "patch"))
+                await save_db(affected_paths)
+                result["changed"] = True
+                result["data"] = normalized_patch
+                if emit_broadcast and has_any_subscribers():
+                    broadcast_args = (clean_t, fast_clone(normalized_patch), "patch")
 
-            elif action == "delete":
-                current_data = get_nested(DATABASE, path_parts) if path_parts else DATABASE
-                if current_data is None:
-                    continue
+        elif action == "delete":
+            clean_t = "/".join(path_parts)
+            current_data = get_nested(DATABASE, path_parts) if path_parts else DATABASE
+            if current_data is None:
+                result["data"] = None
+            else:
+                if if_match and generate_etag(current_data) != if_match:
+                    return {"ok": False, "status_code": 412, "error": "Precondition Failed (ETag mismatch)"}
                 new_root = _build_post_write_root(path_parts, None, is_patch=False)
                 if not check_write_permission(path_parts, None, auth, is_patch=False, new_root_val=new_root):
-                    continue
+                    return {"ok": False, "status_code": status.HTTP_403_FORBIDDEN, "error": "Permission denied"}
                 if not path_parts:
-                    del_paths.extend(remove_associated_files(DATABASE))
+                    collect_associated_files(DATABASE, local_files, cloud_files)
                     DATABASE.clear()
                 else:
-                    target = get_nested(DATABASE, path_parts)
-                    if target is not None:
-                        del_paths.extend(remove_associated_files(target))
+                    collect_associated_files(current_data, local_files, cloud_files)
                     delete_nested(DATABASE, path_parts)
                 invalidate_cache(path_parts)
-                db_changed = True
-                broadcasts.append((target_clean, None, "delete"))
+                await save_db([path_parts])
+                result["changed"] = True
+                result["data"] = None
+                if emit_broadcast and has_any_subscribers():
+                    broadcast_args = (clean_t, None, "delete")
 
-        if db_changed:
-            await save_db()
+    _cleanup_files_bg(local_files, cloud_files)
+    if broadcast_args is not None:
+        await broadcast(*broadcast_args)
+    return result
 
-    for b_path, b_val, b_evt in broadcasts:
-        await broadcast(b_path, b_val, b_evt)
 
-    if del_paths:
-        async def _del_files():
-            for p in set(del_paths):
-                await run_cloud_delete(p)
-        asyncio.create_task(_del_files())
+async def execute_disconnect_ops(ops_map: Dict[str, tuple], auth: Optional[AuthContext]):
+    if not ops_map:
+        return
+    for target_clean, (action, payload) in ops_map.items():
+        path_parts = [p for p in target_clean.strip("/").split("/") if p]
+        if action in ("put", "patch", "delete"):
+            await apply_mutation(action=action, path_parts=path_parts, payload=payload, auth=auth)
 
 
 HTML_CONSOLE = """<!DOCTYPE html>
@@ -1709,6 +2071,7 @@ HTML_CONSOLE = """<!DOCTYPE html>
         let ws = null;
         let pingInterval = null;
         let reconnectTimer = null;
+        let renderTimer = null;
         let modalMode = 'add';
         let expandedPaths = new Set();
         let retryCount = 0;
@@ -1716,6 +2079,14 @@ HTML_CONSOLE = """<!DOCTYPE html>
         const SVG_PLUS = `<svg class="w-3 h-3" fill="currentColor" viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>`;
         const SVG_EDIT = `<svg class="w-3 h-3" fill="currentColor" viewBox="0 0 24 24"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04c.39-.39.39-1.02 0-1.41l-2.34-2.34c-.39-.39-1.02-.39-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>`;
         const SVG_TRASH = `<svg class="w-3 h-3 text-red-500" fill="currentColor" viewBox="0 0 24 24"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>`;
+
+        function scheduleRender() {
+            if (renderTimer !== null) return;
+            renderTimer = setTimeout(() => {
+                renderTimer = null;
+                requestAnimationFrame(renderTree);
+            }, 150);
+        }
 
         function toggleMenu() { document.getElementById('dropdown-menu').classList.toggle('hidden'); }
         window.onclick = function(e) {
@@ -1732,7 +2103,7 @@ HTML_CONSOLE = """<!DOCTYPE html>
                 if (btn) {
                     btn.innerHTML = `<svg class="w-3.5 h-3.5 text-green-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/></svg>`;
                     setTimeout(() => {
-                        btn.innerHTML = `<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"></path></svg>`;
+                        btn.innerHTML = `<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"></path></svg>`;
                     }, 1500);
                 }
             }
@@ -1799,16 +2170,36 @@ HTML_CONSOLE = """<!DOCTYPE html>
             }
             list.forEach(b => {
                 const tr = document.createElement('tr');
-                tr.innerHTML = `
-                    <td class="px-4 py-2.5 font-mono text-gray-900">${b.filename}</td>
-                    <td class="px-4 py-2.5 text-gray-500">${b.date}</td>
-                    <td class="px-4 py-2.5 text-gray-500">${(b.size / 1024).toFixed(2)} KB</td>
-                    <td class="px-4 py-2.5 text-right space-x-2">
-                        <button onclick="restoreBackup('${b.filename}')" class="text-blue-600 hover:underline">Restore</button>
-                        <a href="/_admin/backups/download/${b.filename}" class="text-gray-600 hover:underline">Download</a>
-                        <button onclick="deleteBackup('${b.filename}')" class="text-red-600 hover:underline">Delete</button>
-                    </td>
-                `;
+                const tdName = document.createElement('td');
+                tdName.className = 'px-4 py-2.5 font-mono text-gray-900';
+                tdName.textContent = b.filename;
+                const tdDate = document.createElement('td');
+                tdDate.className = 'px-4 py-2.5 text-gray-500';
+                tdDate.textContent = b.date;
+                const tdSize = document.createElement('td');
+                tdSize.className = 'px-4 py-2.5 text-gray-500';
+                tdSize.textContent = (b.size / 1024).toFixed(2) + ' KB';
+                const tdAct = document.createElement('td');
+                tdAct.className = 'px-4 py-2.5 text-right space-x-2';
+                const rBtn = document.createElement('button');
+                rBtn.className = 'text-blue-600 hover:underline';
+                rBtn.textContent = 'Restore';
+                rBtn.onclick = () => restoreBackup(b.filename);
+                const dLink = document.createElement('a');
+                dLink.className = 'text-gray-600 hover:underline';
+                dLink.href = '/_admin/backups/download/' + encodeURIComponent(b.filename);
+                dLink.textContent = 'Download';
+                const delBtn = document.createElement('button');
+                delBtn.className = 'text-red-600 hover:underline';
+                delBtn.textContent = 'Delete';
+                delBtn.onclick = () => deleteBackup(b.filename);
+                tdAct.appendChild(rBtn);
+                tdAct.appendChild(dLink);
+                tdAct.appendChild(delBtn);
+                tr.appendChild(tdName);
+                tr.appendChild(tdDate);
+                tr.appendChild(tdSize);
+                tr.appendChild(tdAct);
                 tbody.appendChild(tr);
             });
         }
@@ -1825,7 +2216,7 @@ HTML_CONSOLE = """<!DOCTYPE html>
 
         async function restoreBackup(filename) {
             if (confirm(`Restore ${filename}? This will overwrite current database.`)) {
-                const res = await fetch(`/_admin/backups/restore/${filename}`, { method: 'POST' });
+                const res = await fetch(`/_admin/backups/restore/${encodeURIComponent(filename)}`, { method: 'POST' });
                 if (res.ok) {
                     refreshData();
                     alert('Backup restored successfully!');
@@ -1837,7 +2228,7 @@ HTML_CONSOLE = """<!DOCTYPE html>
 
         async function deleteBackup(filename) {
             if (confirm(`Delete backup ${filename}?`)) {
-                const res = await fetch(`/_admin/backups/${filename}`, { method: 'DELETE' });
+                const res = await fetch(`/_admin/backups/${encodeURIComponent(filename)}`, { method: 'DELETE' });
                 if (res.ok) {
                     loadBackups();
                 } else {
@@ -1902,11 +2293,11 @@ HTML_CONSOLE = """<!DOCTYPE html>
                 } else if (msg.event === 'snapshot') {
                     if (!msg.notModified) {
                         applyLocalDelta(msg.path || '', 'put', msg.data);
-                        renderTree();
+                        scheduleRender();
                     }
                 } else {
                     applyLocalDelta(msg.path || '', msg.event, msg.data);
-                    renderTree();
+                    scheduleRender();
                 }
             };
             sock.onclose = () => {
@@ -1933,7 +2324,7 @@ HTML_CONSOLE = """<!DOCTYPE html>
                 if (r.ok) {
                     const data = await r.json();
                     db = data || {};
-                    renderTree();
+                    scheduleRender();
                 }
             } catch (e) {}
         }
@@ -1945,7 +2336,9 @@ HTML_CONSOLE = """<!DOCTYPE html>
                 root.innerHTML = '<div class="text-gray-400 italic py-6 text-center text-xs">Database is empty. Click "+ Add node" to begin.</div>';
                 return;
             }
-            Object.keys(db).forEach(k => { root.appendChild(createBranch(k, k, db[k])); });
+            const frag = document.createDocumentFragment();
+            Object.keys(db).forEach(k => { frag.appendChild(createBranch(k, k, db[k])); });
+            root.appendChild(frag);
         }
 
         function createBranch(path, key, val) {
@@ -2178,6 +2571,7 @@ async def delete_upload_file(filename: str, request: Request):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid filename")
 
     deleted_paths: List[str] = []
+    affected: List[List[str]] = []
     async with db_lock:
         matched_paths = find_file_record_paths(DATABASE, clean_name)
         paths_to_check = matched_paths if matched_paths else [["uploads", os.path.splitext(clean_name)[0]]]
@@ -2190,22 +2584,17 @@ async def delete_upload_file(filename: str, request: Request):
             if delete_nested(DATABASE, p_parts):
                 invalidate_cache(p_parts)
                 deleted_paths.append("/".join(p_parts))
+                affected.append(p_parts)
 
         if deleted_paths:
             invalidate_cache([])
-            await save_db()
+            await save_db(affected)
 
     for p in deleted_paths:
         await broadcast(p, None, "delete")
 
     fpath = os.path.join(UPLOADS_DIR, clean_name)
-    if os.path.isfile(fpath):
-        try:
-            os.remove(fpath)
-        except Exception:
-            pass
-
-    asyncio.create_task(run_cloud_delete(f"uploads/{clean_name}"))
+    _cleanup_files_bg([fpath], [f"uploads/{clean_name}"])
 
     return {"status": "deleted", "filename": clean_name}
 
@@ -2222,35 +2611,44 @@ async def upload_media_file(
     _, ext = os.path.splitext(original_name)
     saved_filename = f"{push_id}{ext}"
     dest_path = os.path.join(UPLOADS_DIR, saved_filename)
-    size = 0
+    path_parts = [p for p in target_path.strip("/").split("/") if p] + [push_id]
 
+    async with db_lock:
+        if _can_pre_reject_upload(path_parts, auth):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
+
+    size = 0
+    buffer = None
     try:
-        with open(dest_path, "wb") as buffer:
-            while chunk := await file.read(1024 * 1024):
-                size += len(chunk)
-                if size > MAX_UPLOAD_SIZE:
-                    raise HTTPException(
-                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                        detail="File too large (max 50MB)",
-                    )
-                buffer.write(chunk)
+        buffer = open(dest_path, "wb")
+        while chunk := await file.read(1024 * 1024):
+            size += len(chunk)
+            if size > MAX_UPLOAD_SIZE:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail="File too large (max 50MB)",
+                )
+            await asyncio.to_thread(buffer.write, chunk)
     except Exception as e:
-        if os.path.exists(dest_path):
-            try:
-                os.remove(dest_path)
-            except Exception:
-                pass
+        if buffer is not None:
+            buffer.close()
+            buffer = None
+        _cleanup_files_bg([dest_path], [])
         if isinstance(e, HTTPException):
             raise e
         raise HTTPException(status_code=500, detail=f"Failed to write file: {str(e)}")
+    finally:
+        if buffer is not None:
+            buffer.close()
 
-    if HF_TOKEN and not HF_TOKEN.startswith("hf_YOUR"):
+    is_hf_configured = bool(HF_TOKEN and not HF_TOKEN.startswith("hf_YOUR"))
+    if is_hf_configured:
         file_url = f"https://huggingface.co/buckets/{BUCKET_NAME}/resolve/uploads/{saved_filename}"
     else:
         base_url = str(request.base_url).rstrip("/")
         file_url = f"{base_url}/uploads/{saved_filename}"
 
-    record = {
+    record = normalize_firebase_data({
         "id": push_id,
         "name": original_name,
         "filename": saved_filename,
@@ -2258,59 +2656,47 @@ async def upload_media_file(
         "content_type": file.content_type,
         "size": size,
         "timestamp": server_now_ms(),
-    }
+    })
 
-    path_parts = [p for p in target_path.strip("/").split("/") if p] + [push_id]
     async with db_lock:
         new_root = _build_post_write_root(path_parts, record, is_patch=False)
         if not check_write_permission(path_parts, record, auth, new_root_val=new_root):
-            if os.path.exists(dest_path):
-                os.remove(dest_path)
+            _cleanup_files_bg([dest_path], [])
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
         if not check_validation(path_parts, record, auth, new_root_val=new_root):
-            if os.path.exists(dest_path):
-                os.remove(dest_path)
+            _cleanup_files_bg([dest_path], [])
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Validation failed")
 
-    is_hf_configured = bool(HF_TOKEN and not HF_TOKEN.startswith("hf_YOUR"))
     if is_hf_configured:
         pushed = await push_single_file_to_hf(dest_path, f"uploads/{saved_filename}")
+        _cleanup_files_bg([dest_path], [])
         if not pushed:
-            if os.path.exists(dest_path):
-                try:
-                    os.remove(dest_path)
-                except Exception:
-                    pass
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="Cloud storage push failed. Please try again.",
             )
-        if os.path.exists(dest_path):
-            try:
-                os.remove(dest_path)
-            except Exception:
-                pass
 
     clean_path = "/".join(path_parts)
+    broadcast_record = None
     async with db_lock:
         new_root = _build_post_write_root(path_parts, record, is_patch=False)
         if not check_write_permission(path_parts, record, auth, new_root_val=new_root) or not check_validation(
             path_parts, record, auth, new_root_val=new_root
         ):
-            if os.path.exists(dest_path):
-                try:
-                    os.remove(dest_path)
-                except Exception:
-                    pass
-            if is_hf_configured:
-                asyncio.create_task(run_cloud_delete(f"uploads/{saved_filename}"))
+            _cleanup_files_bg(
+                [dest_path] if not is_hf_configured else [],
+                [f"uploads/{saved_filename}"] if is_hf_configured else [],
+            )
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission or validation failed")
 
-        set_nested(DATABASE, path_parts, record)
+        set_nested_clean(DATABASE, path_parts, record)
         invalidate_cache(path_parts)
-        await save_db()
+        await save_db([path_parts])
+        if has_any_subscribers():
+            broadcast_record = fast_clone(record)
 
-    await broadcast(clean_path, record, "put")
+    if broadcast_record is not None:
+        await broadcast(clean_path, broadcast_record, "put")
     return jresp({"status": "success", "path": clean_path, "data": record})
 
 
@@ -2320,21 +2706,22 @@ async def upload_media_file(
 async def get_raw_data(request: Request, full_path: str = ""):
     auth = resolve_auth(request)
     path_parts = [p for p in full_path.strip("/").split("/") if p]
-    if not check_read_permission(path_parts, auth):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
-    data = DATABASE if not path_parts else get_nested(DATABASE, path_parts)
-    if data is None:
-        data = {}
-
     headers = {}
-    if wants_etag(request):
-        etag = generate_etag(data)
-        headers["ETag"] = etag
-        if_none_match = request.headers.get("if-none-match")
-        if if_none_match and if_none_match == etag:
-            return Response(status_code=304, headers=headers)
+    async with db_lock:
+        if not check_read_permission(path_parts, auth):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
+        data = DATABASE if not path_parts else get_nested(DATABASE, path_parts)
+        if data is None:
+            data = {}
+        if wants_etag(request):
+            etag = generate_etag(data)
+            headers["ETag"] = etag
+            if_none_match = request.headers.get("if-none-match")
+            if if_none_match and if_none_match == etag:
+                return Response(status_code=304, headers=headers)
+        body_bytes = dumps_bytes(data)
 
-    return jresp(data, headers=headers)
+    return Response(content=body_bytes, status_code=200, media_type="application/json", headers=headers)
 
 
 @app.get("/_admin/rules")
@@ -2402,7 +2789,7 @@ async def make_backup():
     filename = f"backup_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.json"
     dest = _safe_backup_path(filename)
     async with db_lock:
-        snapshot_bytes = dumps_bytes(DATABASE)
+        snapshot_bytes = dumps_bytes(_persistent_view(DATABASE))
     await asyncio.to_thread(_atomic_write_bytes, dest, snapshot_bytes)
     await push_single_file_to_hf(dest, f"backups/{filename}")
     return {"status": "created", "filename": filename}
@@ -2432,14 +2819,18 @@ async def restore_backup(filename: str):
             return orjson.loads(raw) if orjson is not None else json.loads(raw.decode("utf-8", "replace"))
 
     data = normalize_firebase_data(await asyncio.to_thread(_read))
+    broadcast_snapshot = None
     async with db_lock:
         DATABASE.clear()
         if isinstance(data, dict):
             DATABASE.update(data)
         invalidate_cache([])
         await save_db()
+        if has_any_subscribers():
+            broadcast_snapshot = fast_clone(DATABASE)
     await flush_now()
-    await broadcast("", DATABASE, "put")
+    if broadcast_snapshot is not None:
+        await broadcast("", broadcast_snapshot, "put")
     return {"status": "restored"}
 
 
@@ -2466,17 +2857,8 @@ async def download_backup(filename: str):
 @app.delete("/_admin/backups/{filename}")
 async def delete_backup(filename: str):
     fp = _safe_backup_path(filename)
-    if os.path.exists(fp):
-        try:
-            os.remove(fp)
-        except Exception:
-            pass
-
-    asyncio.create_task(run_cloud_delete(f"backups/{filename}"))
+    _cleanup_files_bg([fp], [f"backups/{os.path.basename(filename)}"])
     return {"status": "deleted"}
-
-
-NO_STORE_HEADERS = {"Cache-Control": "no-store, max-age=0"}
 
 
 @app.get("/api/time")
@@ -2522,106 +2904,45 @@ async def read_endpoint(
     auth = resolve_auth(request)
     full_path = strip_json_suffix(full_path)
     path_parts = [p for p in full_path.strip("/").split("/") if p]
-
-    if not check_read_permission(path_parts, auth):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
-    data = DATABASE if not path_parts else get_nested(DATABASE, path_parts)
-
     headers = {}
-    if wants_etag(request):
-        etag = generate_etag(data)
-        headers["ETag"] = etag
-        if_none_match = request.headers.get("if-none-match")
-        if if_none_match and if_none_match == etag:
-            return Response(status_code=304, headers=headers)
 
-    if data is None:
-        return jresp(None, headers=headers)
+    async with db_lock:
+        if not check_read_permission(path_parts, auth):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
+        data = DATABASE if not path_parts else get_nested(DATABASE, path_parts)
 
-    if shallow and isinstance(data, dict):
-        return jresp({k: True for k in data.keys()}, headers=headers)
+        if wants_etag(request):
+            etag = generate_etag(data)
+            headers["ETag"] = etag
+            if_none_match = request.headers.get("if-none-match")
+            if if_none_match and if_none_match == etag:
+                return Response(status_code=304, headers=headers)
 
-    if orderBy and isinstance(data, dict):
-        clean_order_by = orderBy.strip('"\'')
-
-        def parse_param(val_str):
-            if val_str is None:
-                return None
-            try:
-                return json.loads(val_str)
-            except Exception:
-                return val_str.strip('"\'')
-
-        eq_val = parse_param(equalTo)
-        st_val = parse_param(startAt)
-        ed_val = parse_param(endAt)
-
-        path_key = "/".join(path_parts)
-        is_indexed = False
-
-        idx_cfg = get_index_configuration(path_parts)
-        if isinstance(idx_cfg, list) and clean_order_by in idx_cfg:
-            is_indexed = True
-        elif isinstance(idx_cfg, str) and clean_order_by == idx_cfg:
-            is_indexed = True
-
-        if is_indexed:
-            if path_key not in INDEX_CACHE:
-                INDEX_CACHE[path_key] = {}
-
-            if clean_order_by not in INDEX_CACHE[path_key]:
-                temp_list = []
-                for k, v in data.items():
-                    if clean_order_by == "$key":
-                        item_val = k
-                    elif clean_order_by == "$value":
-                        item_val = v
-                    elif isinstance(v, dict):
-                        item_val = v.get(clean_order_by)
-                    else:
-                        item_val = None
-                    temp_list.append((item_val, k, v))
-
-                temp_list.sort(key=lambda x: (_firebase_sort_key(x[0]), str(x[1])))
-                INDEX_CACHE[path_key][clean_order_by] = temp_list
-
-            sorted_data = INDEX_CACHE[path_key][clean_order_by]
+        if data is None:
+            body_bytes = b"null"
+        elif shallow and isinstance(data, dict):
+            body_bytes = dumps_bytes({k: True for k in data.keys()})
+        elif orderBy and isinstance(data, dict):
+            clean_order_by = orderBy.strip('"\'')
+            path_key = "/".join(path_parts)
+            idx_cfg = get_index_configuration(path_parts)
+            is_indexed = (isinstance(idx_cfg, list) and clean_order_by in idx_cfg) or (
+                isinstance(idx_cfg, str) and clean_order_by == idx_cfg
+            )
+            q_dict = {
+                "orderBy": clean_order_by,
+                "equalTo": equalTo,
+                "startAt": startAt,
+                "endAt": endAt,
+                "limitToFirst": limitToFirst,
+                "limitToLast": limitToLast,
+            }
+            filtered = _limit_snapshot_locked(data, q_dict, path_key=path_key, use_cache=is_indexed)
+            body_bytes = dumps_bytes(filtered)
         else:
-            sorted_data = []
-            for k, v in data.items():
-                if clean_order_by == "$key":
-                    item_val = k
-                elif clean_order_by == "$value":
-                    item_val = v
-                elif isinstance(v, dict):
-                    item_val = v.get(clean_order_by)
-                else:
-                    item_val = None
-                sorted_data.append((item_val, k, v))
+            body_bytes = dumps_bytes(data)
 
-            sorted_data.sort(key=lambda x: (_firebase_sort_key(x[0]), str(x[1])))
-
-        st_key = _firebase_sort_key(st_val) if st_val is not None else None
-        ed_key = _firebase_sort_key(ed_val) if ed_val is not None else None
-
-        filtered_list = []
-        for item_val, k, v in sorted_data:
-            if eq_val is not None and item_val != eq_val:
-                continue
-            if st_key is not None and _firebase_sort_key(item_val) < st_key:
-                continue
-            if ed_key is not None and _firebase_sort_key(item_val) > ed_key:
-                continue
-            filtered_list.append((k, v))
-
-        if limitToFirst and limitToFirst > 0:
-            filtered_list = filtered_list[:limitToFirst]
-        elif limitToLast and limitToLast > 0:
-            filtered_list = filtered_list[-limitToLast:]
-
-        return jresp({k: v for k, v in filtered_list}, headers=headers)
-
-    return jresp(data, headers=headers)
+    return Response(content=body_bytes, status_code=200, media_type="application/json", headers=headers)
 
 
 @app.put("/{full_path:path}")
@@ -2630,56 +2951,18 @@ async def write_endpoint(request: Request, full_path: str = "", payload: Any = B
     auth = resolve_auth(request)
     full_path = strip_json_suffix(full_path)
     path_parts = [p for p in full_path.strip("/").split("/") if p]
-    clean_path = "/".join(path_parts)
-    del_paths = []
-    headers = {}
-
-    async with db_lock:
-        current_data = get_nested(DATABASE, path_parts) if path_parts else DATABASE
-        if_match = request.headers.get("if-match")
-        if if_match and generate_etag(current_data) != if_match:
-            raise HTTPException(status_code=412, detail="Precondition Failed (ETag mismatch)")
-
-        now_ms = server_now_ms()
-        resolved_payload = resolve_server_values(payload, current_data, now_ms)
-        cleaned_payload = normalize_firebase_data(resolved_payload)
-
-        if current_data == cleaned_payload:
-            if wants_etag(request):
-                headers["ETag"] = generate_etag(cleaned_payload)
-            return jresp(cleaned_payload, headers=headers)
-
-        new_root = _build_post_write_root(path_parts, cleaned_payload, is_patch=False)
-        if not check_write_permission(path_parts, cleaned_payload, auth, is_patch=False, new_root_val=new_root):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
-        if not check_validation(path_parts, cleaned_payload, auth, is_patch=False, new_root_val=new_root):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Validation failed")
-
-        if cleaned_payload is None:
-            if not path_parts:
-                del_paths.extend(remove_associated_files(DATABASE))
-                DATABASE.clear()
-            else:
-                if current_data is not None:
-                    del_paths.extend(remove_associated_files(current_data))
-                delete_nested(DATABASE, path_parts)
-        else:
-            set_nested(DATABASE, path_parts, cleaned_payload)
-
-        invalidate_cache(path_parts)
-        await save_db()
-        if wants_etag(request):
-            headers["ETag"] = generate_etag(cleaned_payload)
-
-    await broadcast(clean_path, cleaned_payload, "delete" if cleaned_payload is None else "put")
-
-    if del_paths:
-        async def _del_files():
-            for p in set(del_paths):
-                await run_cloud_delete(p)
-        asyncio.create_task(_del_files())
-
-    return jresp(cleaned_payload, headers=headers)
+    res = await apply_mutation(
+        action="put",
+        path_parts=path_parts,
+        payload=payload,
+        auth=auth,
+        if_match=request.headers.get("if-match"),
+        include_etag=wants_etag(request),
+    )
+    if not res["ok"]:
+        raise HTTPException(status_code=res["status_code"], detail=res["error"])
+    headers = {"ETag": res["etag"]} if "etag" in res else None
+    return jresp(res.get("data"), headers=headers)
 
 
 @app.patch("/{full_path:path}")
@@ -2687,59 +2970,16 @@ async def patch_endpoint(full_path: str, request: Request, payload: Dict[str, An
     auth = resolve_auth(request)
     full_path = strip_json_suffix(full_path)
     base_parts = [p for p in full_path.strip("/").split("/") if p]
-    clean_path = "/".join(base_parts)
-    del_paths = []
-
-    async with db_lock:
-        current_data = get_nested(DATABASE, base_parts) if base_parts else DATABASE
-        if_match = request.headers.get("if-match")
-        if if_match and generate_etag(current_data) != if_match:
-            raise HTTPException(status_code=412, detail="Precondition Failed (ETag mismatch)")
-
-        now_ms = server_now_ms()
-        normalized_patch: Dict[str, Any] = {}
-        for k, v in payload.items():
-            rel_parts = [p for p in str(k).strip("/").split("/") if p]
-            existing = get_nested(DATABASE, base_parts + rel_parts)
-            val = normalize_firebase_data(resolve_server_values(v, existing, now_ms))
-            if existing != val:
-                normalized_patch[_clean_str(str(k))] = val
-
-        if not normalized_patch:
-            return jresp({})
-
-        new_root = _build_post_write_root(base_parts, normalized_patch, is_patch=True)
-        if not check_write_permission(base_parts, normalized_patch, auth, is_patch=True, new_root_val=new_root):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
-        if not check_validation(base_parts, normalized_patch, auth, is_patch=True, new_root_val=new_root):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Validation failed")
-
-        for rel_key, val in normalized_patch.items():
-            rel_parts = [p for p in str(rel_key).strip("/").split("/") if p]
-            target_parts = base_parts + rel_parts
-            if not target_parts:
-                continue
-            if val is None:
-                target = get_nested(DATABASE, target_parts)
-                if target is not None:
-                    del_paths.extend(remove_associated_files(target))
-                delete_nested(DATABASE, target_parts)
-            else:
-                set_nested(DATABASE, target_parts, val)
-            invalidate_cache(target_parts)
-
-        invalidate_cache(base_parts)
-        await save_db()
-
-    await broadcast(clean_path, normalized_patch, "patch")
-
-    if del_paths:
-        async def _del_files():
-            for p in set(del_paths):
-                await run_cloud_delete(p)
-        asyncio.create_task(_del_files())
-
-    return jresp(normalized_patch)
+    res = await apply_mutation(
+        action="patch",
+        path_parts=base_parts,
+        payload=payload,
+        auth=auth,
+        if_match=request.headers.get("if-match"),
+    )
+    if not res["ok"]:
+        raise HTTPException(status_code=res["status_code"], detail=res["error"])
+    return jresp(res.get("data", {}))
 
 
 @app.post("/{full_path:path}")
@@ -2747,31 +2987,15 @@ async def post_push_endpoint(full_path: str, request: Request, payload: Any = Bo
     auth = resolve_auth(request)
     full_path = strip_json_suffix(full_path)
     path_parts = [p for p in full_path.strip("/").split("/") if p]
-    push_id = generate_push_id()
-    target_parts = path_parts + [push_id]
-    clean_path = "/".join(target_parts)
-    did_write = False
-
-    async with db_lock:
-        resolved_payload = resolve_server_values(payload, None, server_now_ms())
-        cleaned_payload = normalize_firebase_data(resolved_payload)
-        new_root = _build_post_write_root(target_parts, cleaned_payload, is_patch=False)
-
-        if not check_write_permission(target_parts, cleaned_payload, auth, is_patch=False, new_root_val=new_root):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
-        if not check_validation(target_parts, cleaned_payload, auth, is_patch=False, new_root_val=new_root):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Validation failed")
-
-        if cleaned_payload is not None:
-            set_nested(DATABASE, target_parts, cleaned_payload)
-            invalidate_cache(target_parts)
-            await save_db()
-            did_write = True
-
-    if did_write:
-        await broadcast(clean_path, cleaned_payload, "put")
-
-    return jresp({"name": push_id})
+    res = await apply_mutation(
+        action="push",
+        path_parts=path_parts,
+        payload=payload,
+        auth=auth,
+    )
+    if not res["ok"]:
+        raise HTTPException(status_code=res["status_code"], detail=res["error"])
+    return jresp({"name": res["name"]})
 
 
 @app.delete("/{full_path:path}")
@@ -2780,43 +3004,16 @@ async def delete_endpoint(full_path: str = "", request: Request = None):
     auth = resolve_auth(request) if request is not None else None
     full_path = strip_json_suffix(full_path)
     path_parts = [p for p in full_path.strip("/").split("/") if p]
-    clean_path = "/".join(path_parts)
-    del_paths = []
-
-    async with db_lock:
-        current_data = get_nested(DATABASE, path_parts) if path_parts else DATABASE
-        if current_data is None:
-            return jresp({"status": "deleted", "path": clean_path})
-
-        if request is not None:
-            if_match = request.headers.get("if-match")
-            if if_match and generate_etag(current_data) != if_match:
-                raise HTTPException(status_code=412, detail="Precondition Failed (ETag mismatch)")
-
-        new_root = _build_post_write_root(path_parts, None, is_patch=False)
-        if not check_write_permission(path_parts, None, auth, is_patch=False, new_root_val=new_root):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
-
-        if not path_parts:
-            del_paths.extend(remove_associated_files(DATABASE))
-            DATABASE.clear()
-        else:
-            if current_data is not None:
-                del_paths.extend(remove_associated_files(current_data))
-            delete_nested(DATABASE, path_parts)
-
-        invalidate_cache(path_parts)
-        await save_db()
-
-    await broadcast(clean_path, None, "delete")
-
-    if del_paths:
-        async def _del_files():
-            for p in set(del_paths):
-                await run_cloud_delete(p)
-        asyncio.create_task(_del_files())
-
-    return jresp({"status": "deleted", "path": clean_path})
+    if_match = request.headers.get("if-match") if request is not None else None
+    res = await apply_mutation(
+        action="delete",
+        path_parts=path_parts,
+        auth=auth,
+        if_match=if_match,
+    )
+    if not res["ok"]:
+        raise HTTPException(status_code=res["status_code"], detail=res["error"])
+    return jresp({"status": "deleted", "path": res["path"]})
 
 
 @app.websocket("/ws/{full_path:path}")
@@ -2824,13 +3021,14 @@ async def delete_endpoint(full_path: str = "", request: Request = None):
 async def ws_endpoint(websocket: WebSocket, full_path: str = ""):
     auth = resolve_auth_ws(websocket)
     path_parts = [p for p in full_path.strip("/").split("/") if p]
-    if not check_read_permission(path_parts, auth):
+    async with db_lock:
+        allowed = check_read_permission(path_parts, auth)
+    if not allowed:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
     await websocket.accept()
     active_websockets.add(websocket)
     ws_disconnect_ops[websocket] = {}
-    subscribed_paths: set = set()
 
     wq: asyncio.Queue = asyncio.Queue(maxsize=WS_QUEUE_MAX)
     ws_queues[websocket] = wq
@@ -2838,30 +3036,31 @@ async def ws_endpoint(websocket: WebSocket, full_path: str = ""):
 
     clean_path = "/".join(path_parts)
     qp = websocket.query_params
-    q_params = {k: qp.get(k) for k in ("orderBy", "limitToFirst", "limitToLast", "startAt", "endAt", "equalTo") if qp.get(k)}
+    q_params = {
+        k: qp.get(k)
+        for k in ("orderBy", "limitToFirst", "limitToLast", "startAt", "endAt", "equalTo")
+        if qp.get(k) is not None
+    }
     wants_full = qp.get("full") in ("1", "true")
 
     if path_parts or wants_full:
-        subscriptions.setdefault(clean_path, {})[websocket] = q_params or None
-        subscribed_paths.add(clean_path)
-
-        raw_data = get_nested(DATABASE, path_parts) if path_parts else DATABASE
-        snap_data = limit_snapshot(raw_data, q_params)
-
-        msg = {"event": "connected", "path": clean_path, "serverTime": server_now_ms()}
-        if path_parts:
-            et = generate_etag(snap_data)
-            msg["etag"] = et
-            client_etag = qp.get("etag") or qp.get("hash")
-            if client_etag and client_etag.strip('"') == et.strip('"'):
-                msg["notModified"] = True
-
-        if not msg.get("notModified"):
-            msg["data"] = snap_data
-
-        await _send_ws_safe(websocket, dumps_str(msg))
+        sub_add(clean_path, websocket, q_params or None)
+        async with db_lock:
+            raw_data = get_nested(DATABASE, path_parts) if path_parts else DATABASE
+            snap_data = _limit_snapshot_locked(raw_data, q_params, clean_path, use_cache=bool(q_params))
+            msg: Dict[str, Any] = {"event": "connected", "path": clean_path, "serverTime": server_now_ms()}
+            if path_parts:
+                et = generate_etag(snap_data)
+                msg["etag"] = et
+                client_etag = qp.get("etag") or qp.get("hash")
+                if client_etag and client_etag.strip('"') == et.strip('"'):
+                    msg["notModified"] = True
+            if not msg.get("notModified"):
+                msg["data"] = snap_data
+            init_payload = dumps_str(msg)
+        _send_ws_safe(websocket, init_payload)
     else:
-        await _send_ws_safe(
+        _send_ws_safe(
             websocket,
             dumps_str({"event": "connected", "path": "", "serverTime": server_now_ms()}),
         )
@@ -2871,7 +3070,7 @@ async def ws_endpoint(websocket: WebSocket, full_path: str = ""):
             try:
                 raw_msg = await asyncio.wait_for(websocket.receive_text(), timeout=45.0)
             except asyncio.TimeoutError:
-                ping_ok = await _send_ws_safe(
+                ping_ok = _send_ws_safe(
                     websocket, dumps_str({"event": "ping", "serverTime": server_now_ms()})
                 )
                 if not ping_ok:
@@ -2887,13 +3086,13 @@ async def ws_endpoint(websocket: WebSocket, full_path: str = ""):
 
             msg_type = msg.get("type") or msg.get("action")
             if msg_type == "ping":
-                await _send_ws_safe(websocket, dumps_str({"event": "pong", "serverTime": server_now_ms()}))
+                _send_ws_safe(websocket, dumps_str({"event": "pong", "serverTime": server_now_ms()}))
 
             elif msg_type == "time":
                 now_ms = server_now_ms()
                 client_time = msg.get("clientTime")
                 offset = (now_ms - client_time) if _is_number(client_time) else 0
-                await _send_ws_safe(
+                _send_ws_safe(
                     websocket,
                     dumps_str({"event": "time", "serverTime": now_ms, "serverTimeOffset": offset}),
                 )
@@ -2902,179 +3101,102 @@ async def ws_endpoint(websocket: WebSocket, full_path: str = ""):
                 token = msg.get("token") or msg.get("cred")
                 new_auth = _resolve_auth_from_token(token)
                 if token and not new_auth:
-                    await _send_ws_safe(websocket, dumps_str({"event": "authAck", "status": "error", "message": "Invalid token"}))
+                    _send_ws_safe(
+                        websocket,
+                        dumps_str({"event": "authAck", "status": "error", "message": "Invalid token"}),
+                    )
                 else:
                     auth = new_auth
-                    await _send_ws_safe(websocket, dumps_str({"event": "authAck", "status": "ok", "uid": auth.uid if auth else None}))
+                    revoked: List[str] = []
+                    current_paths = list(ws_subs.get(websocket, ()))
+                    if current_paths:
+                        async with db_lock:
+                            for sp in current_paths:
+                                sp_parts = [p for p in sp.split("/") if p] if sp else []
+                                if not check_read_permission(sp_parts, auth):
+                                    revoked.append(sp)
+                    for sp in revoked:
+                        sub_remove(sp, websocket)
+                        _send_ws_safe(
+                            websocket,
+                            dumps_str({"event": "error", "path": sp, "message": "Permission denied"}),
+                        )
+                    _send_ws_safe(
+                        websocket,
+                        dumps_str({"event": "authAck", "status": "ok", "uid": auth.uid if auth else None}),
+                    )
 
             elif msg_type in ("subscribe", "listen", "q"):
                 target_path = strip_json_suffix(str(msg.get("path", ""))).strip("/")
                 t_parts = [p for p in target_path.split("/") if p]
-                if not check_read_permission(t_parts, auth):
-                    await _send_ws_safe(websocket, dumps_str({"event": "error", "path": target_path, "message": "Permission denied"}))
+                raw_q = msg.get("query") if isinstance(msg.get("query"), dict) else msg
+                q_spec = {
+                    k: raw_q.get(k)
+                    for k in ("orderBy", "limitToFirst", "limitToLast", "startAt", "endAt", "equalTo")
+                    if raw_q.get(k) is not None
+                } or None
+
+                out_payload = None
+                async with db_lock:
+                    if check_read_permission(t_parts, auth):
+                        raw_data = get_nested(DATABASE, t_parts) if t_parts else DATABASE
+                        snap_data = _limit_snapshot_locked(raw_data, q_spec, target_path, use_cache=bool(q_spec))
+                        out: Dict[str, Any] = {"event": "snapshot", "path": target_path, "serverTime": server_now_ms()}
+                        et = generate_etag(snap_data)
+                        out["etag"] = et
+                        client_hash = msg.get("hash") or msg.get("etag")
+                        if client_hash and str(client_hash).strip('"') == et.strip('"'):
+                            out["notModified"] = True
+                        if not out.get("notModified"):
+                            out["data"] = snap_data
+                        out_payload = dumps_str(out)
+                        sub_add(target_path, websocket, q_spec)
+                if out_payload is None:
+                    _send_ws_safe(
+                        websocket,
+                        dumps_str({"event": "error", "path": target_path, "message": "Permission denied"}),
+                    )
                 else:
-                    raw_q = msg.get("query") if isinstance(msg.get("query"), dict) else msg
-                    q_spec = {k: raw_q.get(k) for k in ("orderBy", "limitToFirst", "limitToLast", "startAt", "endAt", "equalTo") if raw_q.get(k) is not None} or None
-
-                    subscriptions.setdefault(target_path, {})[websocket] = q_spec
-                    subscribed_paths.add(target_path)
-
-                    raw_data = get_nested(DATABASE, t_parts) if t_parts else DATABASE
-                    snap_data = limit_snapshot(raw_data, q_spec)
-
-                    out = {"event": "snapshot", "path": target_path, "serverTime": server_now_ms()}
-                    et = generate_etag(snap_data)
-                    out["etag"] = et
-                    client_hash = msg.get("hash") or msg.get("etag")
-                    if client_hash and str(client_hash).strip('"') == et.strip('"'):
-                        out["notModified"] = True
-
-                    if not out.get("notModified"):
-                        out["data"] = snap_data
-
-                    await _send_ws_safe(websocket, dumps_str(out))
+                    _send_ws_safe(websocket, out_payload)
 
             elif msg_type in ("unsubscribe", "unlisten", "n"):
                 target_path = strip_json_suffix(str(msg.get("path", ""))).strip("/")
-                subscribed_paths.discard(target_path)
-                if target_path in subscriptions:
-                    subscriptions[target_path].pop(websocket, None)
-                    if not subscriptions[target_path]:
-                        del subscriptions[target_path]
+                sub_remove(target_path, websocket)
 
             elif msg_type in ("set", "put", "update", "patch", "push", "remove", "delete"):
                 raw_target = strip_json_suffix(str(msg.get("path", ""))).strip("/")
                 req_id = msg.get("reqId") or msg.get("r")
                 t_parts = [p for p in raw_target.split("/") if p]
-                clean_t = "/".join(t_parts)
-                now_ms = server_now_ms()
                 val = msg.get("data")
-                del_paths = []
-                broadcast_action = None
-                ack_response = None
+
+                if msg_type == "push":
+                    action = "push"
+                elif msg_type in ("update", "patch"):
+                    action = "patch"
+                elif msg_type in ("set", "put"):
+                    action = "put"
+                else:
+                    action = "delete"
 
                 try:
-                    async with db_lock:
-                        if msg_type in ("push",):
-                            push_id = generate_push_id()
-                            target_parts = t_parts + [push_id]
-                            clean_t = "/".join(target_parts)
-                            resolved_val = resolve_server_values(val, None, now_ms)
-                            cleaned_val = normalize_firebase_data(resolved_val)
-                            new_root = _build_post_write_root(target_parts, cleaned_val, is_patch=False)
-                            if not check_write_permission(target_parts, cleaned_val, auth, is_patch=False, new_root_val=new_root):
-                                ack_response = {"event": "writeAck", "reqId": req_id, "status": "error", "error": "Permission denied"}
-                            elif not check_validation(target_parts, cleaned_val, auth, is_patch=False, new_root_val=new_root):
-                                ack_response = {"event": "writeAck", "reqId": req_id, "status": "error", "error": "Validation failed"}
-                            else:
-                                if cleaned_val is not None:
-                                    set_nested(DATABASE, target_parts, cleaned_val)
-                                    invalidate_cache(target_parts)
-                                    await save_db()
-                                broadcast_action = (clean_t, cleaned_val, "put")
-                                ack_response = {"event": "writeAck", "reqId": req_id, "path": clean_t, "name": push_id, "status": "ok"}
-
-                        elif msg_type in ("update", "patch"):
-                            if not isinstance(val, dict):
-                                ack_response = {"event": "writeAck", "reqId": req_id, "status": "error", "error": "Data must be a dictionary"}
-                            else:
-                                normalized_patch: Dict[str, Any] = {}
-                                for k, v in val.items():
-                                    rel_parts = [p for p in str(k).strip("/").split("/") if p]
-                                    existing = get_nested(DATABASE, t_parts + rel_parts)
-                                    nv = normalize_firebase_data(resolve_server_values(v, existing, now_ms))
-                                    if existing != nv:
-                                        normalized_patch[_clean_str(str(k))] = nv
-
-                                if not normalized_patch:
-                                    ack_response = {"event": "writeAck", "reqId": req_id, "path": clean_t, "status": "ok"}
-                                else:
-                                    new_root = _build_post_write_root(t_parts, normalized_patch, is_patch=True)
-                                    if not check_write_permission(t_parts, normalized_patch, auth, is_patch=True, new_root_val=new_root):
-                                        ack_response = {"event": "writeAck", "reqId": req_id, "status": "error", "error": "Permission denied"}
-                                    elif not check_validation(t_parts, normalized_patch, auth, is_patch=True, new_root_val=new_root):
-                                        ack_response = {"event": "writeAck", "reqId": req_id, "status": "error", "error": "Validation failed"}
-                                    else:
-                                        for rel_key, pv in normalized_patch.items():
-                                            rel_parts = [p for p in str(rel_key).strip("/").split("/") if p]
-                                            tp = t_parts + rel_parts
-                                            if not tp:
-                                                continue
-                                            if pv is None:
-                                                target = get_nested(DATABASE, tp)
-                                                if target is not None:
-                                                    del_paths.extend(remove_associated_files(target))
-                                                delete_nested(DATABASE, tp)
-                                            else:
-                                                set_nested(DATABASE, tp, pv)
-                                            invalidate_cache(tp)
-                                        invalidate_cache(t_parts)
-                                        await save_db()
-                                        broadcast_action = (clean_t, normalized_patch, "patch")
-                                        ack_response = {"event": "writeAck", "reqId": req_id, "path": clean_t, "status": "ok"}
-
-                        elif msg_type in ("set", "put"):
-                            current_data = get_nested(DATABASE, t_parts) if t_parts else DATABASE
-                            resolved_val = resolve_server_values(val, current_data, now_ms)
-                            cleaned_val = normalize_firebase_data(resolved_val)
-
-                            if current_data == cleaned_val:
-                                ack_response = {"event": "writeAck", "reqId": req_id, "path": clean_t, "status": "ok"}
-                            else:
-                                new_root = _build_post_write_root(t_parts, cleaned_val, is_patch=False)
-                                if not check_write_permission(t_parts, cleaned_val, auth, is_patch=False, new_root_val=new_root):
-                                    ack_response = {"event": "writeAck", "reqId": req_id, "status": "error", "error": "Permission denied"}
-                                elif not check_validation(t_parts, cleaned_val, auth, is_patch=False, new_root_val=new_root):
-                                    ack_response = {"event": "writeAck", "reqId": req_id, "status": "error", "error": "Validation failed"}
-                                else:
-                                    if cleaned_val is None:
-                                        if not t_parts:
-                                            del_paths.extend(remove_associated_files(DATABASE))
-                                            DATABASE.clear()
-                                        else:
-                                            if current_data is not None:
-                                                del_paths.extend(remove_associated_files(current_data))
-                                            delete_nested(DATABASE, t_parts)
-                                    else:
-                                        set_nested(DATABASE, t_parts, cleaned_val)
-                                    invalidate_cache(t_parts)
-                                    await save_db()
-                                    broadcast_action = (clean_t, cleaned_val, "delete" if cleaned_val is None else "put")
-                                    ack_response = {"event": "writeAck", "reqId": req_id, "path": clean_t, "status": "ok"}
-
-                        elif msg_type in ("remove", "delete"):
-                            current_data = get_nested(DATABASE, t_parts) if t_parts else DATABASE
-                            if current_data is None:
-                                ack_response = {"event": "writeAck", "reqId": req_id, "path": clean_t, "status": "ok"}
-                            else:
-                                new_root = _build_post_write_root(t_parts, None, is_patch=False)
-                                if not check_write_permission(t_parts, None, auth, is_patch=False, new_root_val=new_root):
-                                    ack_response = {"event": "writeAck", "reqId": req_id, "status": "error", "error": "Permission denied"}
-                                else:
-                                    if not t_parts:
-                                        del_paths.extend(remove_associated_files(DATABASE))
-                                        DATABASE.clear()
-                                    else:
-                                        del_paths.extend(remove_associated_files(current_data))
-                                        delete_nested(DATABASE, t_parts)
-                                    invalidate_cache(t_parts)
-                                    await save_db()
-                                    broadcast_action = (clean_t, None, "delete")
-                                    ack_response = {"event": "writeAck", "reqId": req_id, "path": clean_t, "status": "ok"}
-
-                    if del_paths:
-                        async def _del_files():
-                            for p in set(del_paths):
-                                await run_cloud_delete(p)
-                        asyncio.create_task(_del_files())
-
-                    if broadcast_action:
-                        await broadcast(*broadcast_action)
-                    if ack_response:
-                        await _send_ws_safe(websocket, dumps_str(ack_response))
-
+                    res = await apply_mutation(
+                        action=action,
+                        path_parts=t_parts,
+                        payload=val,
+                        auth=auth,
+                    )
+                    if not res["ok"]:
+                        ack = {"event": "writeAck", "reqId": req_id, "status": "error", "error": res["error"]}
+                    else:
+                        ack = {"event": "writeAck", "reqId": req_id, "path": res["path"], "status": "ok"}
+                        if "name" in res:
+                            ack["name"] = res["name"]
+                    _send_ws_safe(websocket, dumps_str(ack))
                 except Exception as e:
-                    await _send_ws_safe(websocket, dumps_str({"event": "writeAck", "reqId": req_id, "status": "error", "error": str(e)}))
+                    _send_ws_safe(
+                        websocket,
+                        dumps_str({"event": "writeAck", "reqId": req_id, "status": "error", "error": str(e)}),
+                    )
 
             elif msg_type in ("onDisconnectPut", "onDisconnectPatch", "onDisconnectDelete", "onDisconnectCancel"):
                 raw_target = msg.get("path")
@@ -3098,21 +3220,17 @@ async def ws_endpoint(websocket: WebSocket, full_path: str = ""):
                 elif msg_type == "onDisconnectDelete":
                     ops[target_clean] = ("delete", None)
 
-                await _send_ws_safe(
+                _send_ws_safe(
                     websocket,
                     dumps_str({"event": "onDisconnectAck", "type": msg_type, "path": target_clean}),
                 )
     except (WebSocketDisconnect, Exception):
         pass
     finally:
-        ws_queues.pop(websocket, None)
+        if ws_queues.get(websocket) is wq:
+            ws_queues.pop(websocket, None)
         writer_task.cancel()
         _drop_ws(websocket)
-        for p in subscribed_paths:
-            if p in subscriptions:
-                subscriptions[p].pop(websocket, None)
-                if not subscriptions[p]:
-                    del subscriptions[p]
         pending_ops = ws_disconnect_ops.pop(websocket, {})
         if pending_ops:
             try:
@@ -3124,4 +3242,5 @@ async def ws_endpoint(websocket: WebSocket, full_path: str = ""):
 if __name__ == "__main__":
     import uvicorn
     port = int(os.getenv("PORT", 8000))
-    uvicorn.run("app:app", host="0.0.0.0", port=port, ws_per_message_deflate=True)
+    ws_deflate = os.getenv("WS_PER_MESSAGE_DEFLATE", "true").lower() in ("1", "true", "yes")
+    uvicorn.run("app:app", host="0.0.0.0", port=port, ws_per_message_deflate=ws_deflate)
